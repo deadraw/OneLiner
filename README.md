@@ -65,12 +65,16 @@ In the desktop app, point at any part of the strip to see more, written into the
 | Part | Hover shows |
 |---|---|
 | **git** | one changed file with its lines (`register.tsx +12 −3`), or how many and their lines (`4 edits +43 −18`); the last commit's files and age (`last: handoff.md, problem.c · 7m ago`) |
-| **dev** | the server address, or the full build error; while it runs, **■** stops it and **↻** restarts it (whoever started it: **Start**, Claude or a terminal) |
+| **dev** | the server address, or the full build error; while it runs, **■** stops it and **↻** restarts it (whoever started it: **Start**, Claude or a terminal); **⇄** picks another server or port (see below) |
 | **5h limit** | reset time, fill forecast, weekly window, what this conversation has cost at API prices (`$2.43`, kept across restarts and resumes), and `↑ 3 agents` while helpers are using it |
 | **ctx** | free space and window size, with **📝** (handoff) and **♻️** (compact) at any fill level |
 | **cache** | when it expires if you stay idle, and its lifetime; on a 60-minute cache, **🔥** keeps it warm (see below) |
 
 Token counts read the way you'd say them: `482k`, `1M`, `1.2M`.
+
+### Dev server
+
+**⇄** in the dev part's hover opens a panel with every server the project can run: each `.claude/launch.json` configuration and each `dev` script in the project's folder or one folder down, with its port. **›** picks one, **other port** runs the same server on a port you type (Start puts it in the command, as `PORT` and `--port` where the tool takes it), and **auto** goes back to the first one found. Your choice is saved per project. Without a choice the port comes from the script (`--port`, `-p`, `PORT=`), then `.env`, then the tool's default, and when the server prints another address (a port already taken) the strip follows it.
 
 ### Changes
 
@@ -127,14 +131,21 @@ Picking an item fills your prompt box. Nothing is sent until you press Enter.
 
 `/report` (or **▤ report** in the tools list) opens a pane with what Claude did for you, from real numbers only:
 
-- **Today / Week / Month / Year** tabs.
-- **AI TIME**: how long Claude worked on your prompts. **SESSIONS**: how many sessions had turns. **API PRICE**: what the same tokens would have cost at API prices, from Claude Code's own cost figures.
-- **~ cache saved**, the one estimate: what the prompt cache took off the bill, from the API's price ratios. Then tasks (prompts you typed that got an answer) and tokens.
-- **WHO DID THE WORK**: the share per model, helpers included. **WHERE IT WENT**: the share per project.
-- **Tasks / Tokens**: the rows count tasks (with the price per model) or tokens. Tokens are kept per model and project from 1.0.10 on; for earlier days a day's total is split by its tasks, marked **~** where several models or projects shared that day.
-- A chart of AI time per day (per month for the year), today in gold, and your streak of active days.
+- **Today / Week / Month / Year** tabs, and **← →** to step back through earlier days, weeks, months and years.
+- **AI TIME**: how long Claude worked on your prompts, with ▲ ▼ against the period before. **SESSIONS**: how many sessions had turns, and the tasks (prompts you typed that got an answer). **API PRICE**: what the same tokens would have cost at API prices, from Claude Code's own cost figures. **TOKENS**: all of them (input, output, cache reads and writes), and the share read from cache.
+- **SAVED BY CACHE**, the one estimate: what the prompt cache took off the bill, from the API's price ratios.
+- Your busiest day, your longest single task and your streak of active days, then **HIGHLIGHTS**: a record day or month, how far your streak is from your best, your best cache period.
+- **WHO DID THE WORK**: the share per model, helpers included, with the price per task. **WHERE IT WENT**: the share per project, a small bar per day, and the change against the period before.
+- **Tasks / Tokens**: the rows count tasks or tokens. Tokens are kept per model and project from 1.0.10 on; for earlier days a day's total is split by its tasks, marked **~** where several models or projects shared that day.
+- A chart of AI time per day (per month for the year), stacked by model, with the average and today in gold. The year also gets **EVERY DAY**, a calendar of active days.
+- **WHEN YOU WORK**: your AI time by hour of the day, and the hours you work most.
 
-It counts from the moment you install 1.0.8; nothing before that is known. The figures are kept on your machine in Claude Code's mod store, one entry per day. Running `/report` again closes it.
+<p align="center">
+  <img src=".github/assets/report_week.png" alt="The work report, Week tab: AI time, cache saved, sessions, API price, tokens, highlights, models, projects, the last 7 days and the hours you work (sample data)" width="49%">
+  <img src=".github/assets/report_year.png" alt="The work report, Year tab: the same, with a calendar of active days and a chart by month (sample data)" width="49%">
+</p>
+
+It counts from the moment you install 1.0.8; nothing before that is known. The longest task and the hours you work are kept from 1.0.16 on. The figures are kept on your machine in Claude Code's mod store, one entry per day. Running `/report` again closes it.
 
 ## Commands
 
@@ -275,7 +286,7 @@ No telemetry and no services of its own: nothing leaves your machine except thro
 |---|---|
 | `git` in your project, including a background `git fetch` every 5 minutes (downloads, never changes your files) | always, in a git project |
 | your build (`npm run build`, or `gradlew assembleDebug` in an Android project) | before a `/shipit` commit, when `SHIP_BUILD` is on |
-| your dev command (from `.claude/launch.json`, with its `env`, else `npm run dev`) | when you press **Start** |
+| your dev command (from `.claude/launch.json`, with its `env`, else `npm run dev` in the project or one folder down; the port you picked with **⇄** goes in its command, `PORT` and `--port`) | when you press **Start** |
 | `netstat -ano` and `taskkill /PID <pid> /T /F` on Windows, `lsof` and `kill` elsewhere, on the process listening on your dev port | when you press **■** or **↻** |
 | an HTTP request to `http://localhost:<your dev port>/` | to show whether the dev server is up |
 | `gh` (the GitHub CLI): `gh --version`, `gh pr view`, `gh pr create` | when you press **Create PR** |

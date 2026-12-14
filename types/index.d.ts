@@ -179,9 +179,13 @@ declare module 'claude-code' {
       rowAsk: { text: string; options: string[] } | null
       /** The changes panel under the strip (a click on git's ▾). */
       isChangesOpen: boolean
+      /** The dev server picker under the strip (⇄ on the dev part's hover), while typing a port of your own. */
+      devPicker: { isTyping: boolean } | null
       /** The report pane's tab. */
       reportTab: 'today' | 'week' | 'month' | 'year'
       reportBy: 'tasks' | 'tokens'
+      /** How many periods back the report pane looks (← →): 0 is the current one. */
+      reportOffset: number
       /** Prompt Upgrade's pane: the step it is on and what it has so far. */
       upgrade: UpgradeState
       /** Helper agents: the cap and model for the task, and the helpers it started (◈ on the strip). */

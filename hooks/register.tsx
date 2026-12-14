@@ -37,11 +37,15 @@ type ReportDay = {
   weighted: number
   /** Conversations worked in that day, by their first launch. */
   sessions: number[]
-  /** By model: its tasks, its cost and (since v1.0.10) its tokens, helpers' included. */
-  models: Record<string, { tasks: number; usd: number; tokens?: number }>
+  /** By model: its tasks, its cost, (since v1.0.10) its tokens, helpers' included, and (since v1.0.16) its AI time in ms. */
+  models: Record<string, { tasks: number; usd: number; tokens?: number; ms?: number }>
   projects: Record<string, number>
   /** Tokens by project, helpers' included (since v1.0.10). */
   projectTokens?: Record<string, number>
+  /** AI time by local hour of the day, 24 entries in ms (since v1.0.16). */
+  hours?: number[]
+  /** The longest single task's AI time, in ms (since v1.0.16). */
+  longestMs?: number
 }
 
 const CACHE_TTL_MIN = 60 // subscription default
@@ -110,9 +114,11 @@ const demo = atom({ plugin: 'oneliner', key: 'demo' } as const, null as string |
 const hidden = atom({ plugin: 'oneliner', key: 'hidden' } as const, [] as string[])
 const stripMenu = atom({ plugin: 'oneliner', key: 'isStripMenuOpen' } as const, false)
 const isChangesOpen = atom({ plugin: 'oneliner', key: 'isChangesOpen' } as const, false)
+const devPicker = atom({ plugin: 'oneliner', key: 'devPicker' } as const, null as { isTyping: boolean } | null)
 const diffView = atom({ plugin: 'oneliner', key: 'diffView' } as const, null as DiffView | null)
 const reportTab = atom({ plugin: 'oneliner', key: 'reportTab' } as const, 'week' as 'today' | 'week' | 'month' | 'year')
 const reportBy = atom({ plugin: 'oneliner', key: 'reportBy' } as const, 'tasks' as 'tasks' | 'tokens') // what the report's rows count
+const reportOffset = atom({ plugin: 'oneliner', key: 'reportOffset' } as const, 0) // periods back (← →)
 const UPGRADE_IDLE: UpgradeState = { stage: 'idle', original: '', questions: [], rewrite: '', added: [], via: null, error: null }
 const upgrade = atom({ plugin: 'oneliner', key: 'upgrade' } as const, UPGRADE_IDLE)
 const AGENTS_IDLE: AgentsState = { cap: null, model: 'same', isCustom: false, isOpen: false, helpers: [] }
@@ -312,6 +318,19 @@ async function gitDir($: Engine): Promise<string | undefined> {
       if (x.kind === 'dir' && !x.name.startsWith('.') && await $.fs.exists(`${root}/${x.name}/.git`)) repos.push(`${root}/${x.name}`)
     }
     if (repos.length === 1) dir = repos[0]!
+    else if (repos.length > 1) {
+      // Several (a repo, its worktree, a second clone): the one being worked on, with uncommitted
+      // changes first, then the newest commit.
+      const scored = await Promise.all(repos.map(async r => {
+        const [st, at] = await Promise.all([
+          $.process.run(['git', 'status', '--porcelain'], { cwd: r, timeoutMs: 15_000 }).catch(() => null),
+          $.process.run(['git', 'log', '-1', '--format=%ct'], { cwd: r, timeoutMs: 15_000 }).catch(() => null),
+        ])
+        return { r, isDirty: !!st?.stdout.trim(), at: Number(at?.stdout.trim()) || 0 }
+      }))
+      scored.sort((a, b) => Number(b.isDirty) - Number(a.isDirty) || b.at - a.at)
+      dir = scored[0]!.r
+    }
   } else if (!top || top.exitCode !== 0) {
     return root // git itself failed (a timeout, a slow start): look again next time
   }
@@ -527,7 +546,7 @@ const ANDROID_JAVA_HOME = 'C:/Program Files/Android/Android Studio/jbr'
 /** Runs the project's build; resolves the first error line, or null when it passed or there is none. */
 async function buildCheck($: Engine): Promise<string | null> {
   if (!SHIP_BUILD) return null
-  const cwd = await $.session.cwd()
+  const cwd = (await $.session.root().catch(() => '')) || (await $.session.cwd())
   const wrap = (argv: string[]) => (isWindows(cwd) ? ['cmd', '/c', ...argv] : argv)
   let argv: string[] | null = null
   let env: Record<string, string> | undefined
@@ -647,18 +666,21 @@ async function prText($: Engine, base: string): Promise<{ title: string; body: s
 // ── loading the strip, and reloading it while developing ────────
 
 /** For the credit line. Raised with plugin.json and marketplace.json at every release. */
-const VERSION = '1.0.15'
+const VERSION = '1.0.16'
 
 /** Every reading the strip shows, in the background: limit + ctx first, then git, dev and the rest. */
 function loadReadings($: Engine, cwd: string, at: number) {
   void refreshLimit($).then(() => seedCache($, cwd, at))
   void refreshGit($).then(() => fetchRemote($)).then(() => refreshGit($))
   // A dev server that isn't running takes Windows ~2-4 s to refuse, so its probe never holds the rest.
-  void (async () => {
-    const found = await detectDev($, cwd)
-    await update($, dev, (): DevState => ({ port: found?.port ?? null, status: found ? 'down' : 'none', error: null }))
-    await probeDev($)
-  })()
+  void loadDev($, cwd)
+}
+
+/** Reads which dev server the project has (or the one picked with ⇄) and whether it answers. */
+async function loadDev($: Engine, cwd: string) {
+  const found = await detectDev($, cwd)
+  await update($, dev, (): DevState => ({ port: found?.port ?? null, status: found ? 'down' : 'none', error: null }))
+  await probeDev($)
 }
 
 /**
@@ -672,6 +694,7 @@ async function reloadStrip($: Engine, cwd: string, isFresh: boolean) {
     update($, nextSteps, (s): NextState => ({ ...s, isOpen: false, view: 'main' })),
     update($, stripMenu, () => false),
     update($, isChangesOpen, () => false),
+    update($, devPicker, () => null),
     update($, agents, a => ({ ...a, isOpen: false })),
     update($, diffView, () => null),
     update($, handoffStep, () => null),
@@ -742,33 +765,112 @@ async function disarmAgents($: Engine) {
 
 // ── dev server ──────────────────────────────────────────────────
 
-type LaunchConfig = { runtimeExecutable?: string; runtimeArgs?: string[]; port?: number; env?: Record<string, string> }
+type LaunchConfig = { name?: string; runtimeExecutable?: string; runtimeArgs?: string[]; port?: number; env?: Record<string, string> }
 
 async function readJson($: Engine, path: string): Promise<any> {
   try { return (await $.fs.exists(path)) ? JSON.parse(String(await $.fs.read(path))) : null } catch { return null }
 }
 
-async function detectDev($: Engine, cwd: string): Promise<{ port: number; argv: string[]; env?: Record<string, string> } | null> {
+/**
+ * A dev server the project can run: a launch.json configuration, or a package.json "dev" script in
+ * the project's folder or one folder down (web/, app/). `dir` is where it starts; `script` the npm
+ * script's text, for passing it another port.
+ */
+type DevCandidate = { id: string; name: string; port: number; argv: string[]; env?: Record<string, string>; dir: string; script?: string }
+
+/** The server picked with ⇄ for a project, and a port of your own for it (else its own). */
+type DevPick = { id: string; port?: number }
+const devPickKey = (cwd: string) => `devPick:${cwd.toLowerCase()}`
+
+/** Tools whose dev command takes `--port N`: an npm script for one of them gets it after `--`. */
+const PORT_FLAG_TOOLS = /\b(next|vite|astro|nuxi?|svelte-kit|remix|webpack(-dev-server)?|ng)\b/
+
+/** The port a dev script names (`--port 3210`, `-p 3210`, `PORT=3210`), else null. */
+function scriptPort(script: string): number | null {
+  const m = /(?:--port[= ]|\s-p\s+|PORT=)(\d{2,5})\b/.exec(` ${script}`)
+  return m ? Number(m[1]) : null
+}
+
+/** PORT= in the folder's .env.local or .env, else null. */
+async function envPort($: Engine, dir: string): Promise<number | null> {
+  for (const name of ['.env.local', '.env']) {
+    try {
+      if (!(await $.fs.exists(`${dir}/${name}`))) continue
+      const m = /^\s*PORT\s*=\s*["']?(\d{2,5})/m.exec(String(await $.fs.read(`${dir}/${name}`)))
+      if (m) return Number(m[1])
+    } catch {}
+  }
+  return null
+}
+
+/** Every dev server the project can run: launch.json's first, then the "dev" scripts, the root's first. */
+async function devCandidates($: Engine, cwd: string): Promise<DevCandidate[]> {
+  const isWin = isWindows(cwd)
+  const wrap = (argv: string[]) => (isWin ? ['cmd', '/c', ...argv] : argv)
+  const out: DevCandidate[] = []
   const launch = await readJson($, `${cwd}/.claude/launch.json`)
-  const cfg: LaunchConfig | undefined = launch?.configurations?.find((c: LaunchConfig) => c.port)
-  const wrap = (argv: string[]) => (isWindows(cwd) ? ['cmd', '/c', ...argv] : argv)
-  if (cfg?.port) {
+  const configs: LaunchConfig[] = Array.isArray(launch?.configurations) ? launch.configurations : []
+  configs.forEach((cfg, i) => {
+    if (!cfg?.port) return
     const exe = cfg.runtimeExecutable ?? 'npm'
     const args = cfg.runtimeArgs ?? ['run', 'dev']
     // A path (.venv/Scripts/python.exe) runs as is, from the project: cmd reads its "/" as a switch.
-    // A bare name (npm, npx, php) goes through cmd on Windows, which finds the .cmd shims.
+    // A bare name (npm, npx, php) goes through cmd on Windows, which finds the .cmd shims; cmd itself runs as is.
     const isPath = /[\\/]/.test(exe)
     const full = /^([A-Za-z]:)?[\\/]/.test(exe) ? exe : `${cwd}/${exe}`
-    const argv = isPath ? [isWindows(cwd) ? full.replace(/\//g, '\\') : full, ...args] : wrap([exe, ...args])
+    const argv = isPath ? [isWin ? full.replace(/\//g, '\\') : full, ...args]
+      : /^cmd(\.exe)?$/i.test(exe) ? [exe, ...args] : wrap([exe, ...args])
     // Streamlit asks for an email on its first run and opens a browser: headless skips both.
     const env = { ...(args.includes('streamlit') ? { STREAMLIT_SERVER_HEADLESS: 'true' } : {}), ...(cfg.env ?? {}) }
-    return { port: cfg.port, argv, env }
+    out.push({ id: `launch:${cfg.name ?? i}`, name: cfg.name ?? `config ${i + 1}`, port: cfg.port, argv, env, dir: cwd })
+  })
+  const subs = (await $.fs.list(cwd).catch(() => []))
+    .filter(x => x.kind === 'dir' && !x.name.startsWith('.') && x.name !== 'node_modules')
+    .map(x => `${cwd}/${x.name}`)
+  for (const dir of [cwd, ...subs]) {
+    const script = (await readJson($, `${dir}/package.json`))?.scripts?.dev
+    if (typeof script !== 'string') continue
+    const rel = dir === cwd ? '' : dir.slice(cwd.length + 1)
+    const port = scriptPort(script) ?? (await envPort($, dir))
+      ?? (/astro/.test(script) ? 4321 : /vite|svelte-kit/.test(script) ? 5173 : /\bng\s+serve/.test(script) ? 4200 : 3000)
+    out.push({ id: `script:${rel || '.'}`, name: rel || baseName(cwd), port, argv: wrap(['npm', 'run', 'dev']), dir, script })
   }
-  const pkg = await readJson($, `${cwd}/package.json`)
-  const script: string | undefined = pkg?.scripts?.dev
-  if (!script) return null
-  const port = /astro/.test(script) ? 4321 : /vite/.test(script) ? 5173 : 3000
-  return { port, argv: wrap(['npm', 'run', 'dev']) }
+  return out
+}
+
+/**
+ * The same server on another port: the old port written in its command is swapped for the new one,
+ * PORT is set, and an npm script for a tool that takes it gets `-- --port N`.
+ */
+function withPort(c: DevCandidate, port: number): DevCandidate {
+  if (port === c.port) return c
+  const old = new RegExp(`(?<![\\d.])${c.port}(?!\\d)`, 'g')
+  let argv = c.argv.map((a, i) => (i === 0 ? a : a.replace(old, String(port))))
+  if (c.script !== undefined && PORT_FLAG_TOOLS.test(c.script)) argv = [...argv, '--', '--port', String(port)]
+  return { ...c, port, argv, env: { ...(c.env ?? {}), PORT: String(port) } }
+}
+
+/** The project's dev server: the one picked with ⇄ (on its port), else the first one found. */
+async function detectDev($: Engine, cwd: string): Promise<DevCandidate | null> {
+  const all = await devCandidates($, cwd)
+  const pick = (await $.store.get(devPickKey(cwd)).catch(() => undefined)) as DevPick | undefined
+  const picked = pick ? all.find(c => c.id === pick.id) : undefined
+  if (picked) return pick?.port ? withPort(picked, pick.port) : picked
+  return all[0] ?? null
+}
+
+/**
+ * ⇄'s choice: another server (`id`), another port for it, or back to the first one found (null).
+ * A server Start launched stops first and starts again as picked.
+ */
+async function pickDev($: Engine, cwd: string, choice: DevPick | null) {
+  const wasRunning = devProc !== null
+  if (wasRunning) await stopDev($, cwd)
+  if (choice) await $.store.set(devPickKey(cwd), choice)
+  else await $.store.delete(devPickKey(cwd))
+  await update($, devPicker, () => null)
+  await loadDev($, cwd)
+  if (wasRunning) await startDev($, cwd)
 }
 
 let isProbing = false // one probe at a time
@@ -842,11 +944,27 @@ async function startDev($: Engine, cwd: string) {
   const found = await detectDev($, cwd)
   if (!found) return
   await update($, dev, (cur): DevState => ({ ...cur, status: 'starting', error: null }))
-  const proc = $.process.spawn({ argv: found.argv, ...(found.env ? { env: found.env } : {}) })
+  // In the project root, where launch.json's commands are written from: the session's own folder
+  // moves when Claude changes directory, and "cd web-polish" would then fail at once.
+  // A script one folder down starts in its own folder.
+  const proc = $.process.spawn({ argv: found.argv, cwd: found.dir, ...(found.env ? { env: found.env } : {}) })
   devProc = proc
+  let lastLine = ''
+  let wasUp = false
   void (async () => {
     try {
       for await (const piece of proc) {
+        if ('text' in piece) lastLine = piece.text.trim().split(/\r?\n/).filter(Boolean).pop() ?? lastLine
+        if ('code' in piece && piece.code !== 0 && !wasUp && devProc === proc) {
+          $.ui.toast(`Dev server exited (code ${piece.code})${lastLine ? `: ${lastLine.slice(0, 120)}` : ''}`, { timeoutMs: 10_000 })
+        }
+        // The address the server prints is the truth: Vite and Next move on when the port is taken (5174, 3001).
+        const said = !wasUp && 'text' in piece ? /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b/.exec(piece.text) : null
+        if (said && Number(said[1]) !== found.port) {
+          const port = Number(said[1])
+          await update($, dev, (cur): DevState => ({ ...cur, port }))
+        }
+        if ('text' in piece && /(localhost|127\.0\.0\.1|0\.0\.0\.0):\d+|ready in|started server|can now view/i.test(piece.text)) wasUp = true
         if ('text' in piece && /error/i.test(piece.text)) {
           await update($, dev, (cur): DevState => ({ ...cur, error: (piece.text.trim().split('\n')[0] ?? '').slice(0, 100) }))
         }
@@ -1115,8 +1233,11 @@ function secsLeftExact(c: CacheState, ttl: number, at: number): number | null {
 
 // ── keep warm ───────────────────────────────────────────────────
 
-let isTurnRunning = false // a main turn is running: its own request refreshes the cache
+let isTurnRunning = false // a main turn's model request is running: it refreshes the cache itself
+let turnRunningSince = 0 // when that request started; a turn whose end never came through stops counting after a while
 let isPingTurn = false // the running (or queued) main turn is a keep-warm ping, not your work
+let pingSentAt = 0 // when the last ping was sent: one whose turn never came back is forgotten after a while
+const STALE_TURN_MS = 15 * 60_000
 
 /** The 🔥 button: keep warm on or off. Every turn-on starts the ping count again. */
 async function toggleKeepWarm($: Engine) {
@@ -1124,12 +1245,17 @@ async function toggleKeepWarm($: Engine) {
   $.ui.toast(c.keepWarm
     ? `Keeping the cache warm: a short ping ${KEEP_WARM_LEAD_MIN} min before it runs out, up to ${KEEP_WARM_MAX} times`
     : 'Keep warm off', { timeoutMs: 6000 })
+  // Already within the last 5 minutes: the ping goes now, not at the next minute's check.
+  if (c.keepWarm) await keepWarmTick($)
 }
 
 /** Every minute: 5 minutes left of a 60-minute cache, no turn running, nothing typed → one short ping. */
 async function keepWarmTick($: Engine) {
   const [c, l, at] = await Promise.all([read($, cache), read($, limit), $.clock.now()])
-  if (!c.keepWarm || isTurnRunning || isPingTurn) return
+  if (!c.keepWarm) return
+  if (isTurnRunning && at - turnRunningSince > STALE_TURN_MS) isTurnRunning = false
+  if (isPingTurn && at - pingSentAt > STALE_TURN_MS) isPingTurn = false
+  if (isTurnRunning || isPingTurn) return
   const ttl = cacheTtl(c, l)
   const secs = secsLeftExact(c, ttl, at)
   if (ttl < CACHE_TTL_MIN || secs === null || secs <= 0 || c.resetReason) {
@@ -1141,6 +1267,7 @@ async function keepWarmTick($: Engine) {
   if ((await $.prompt.read()).text.trim()) return // you're typing: your own message will refresh it
   const pings = (c.warmPings ?? 0) + 1
   isPingTurn = true
+  pingSentAt = at
   await update($, cache, x => ({ ...x, warmPings: pings, keepWarm: pings < KEEP_WARM_MAX }))
   try {
     await $.prompt.submit({ text: KEEP_WARM_TEXT })
@@ -1469,9 +1596,25 @@ async function recordReport($: Engine, add: Partial<ReportDay> & { model?: strin
     const day = year[dayKey(now)] ?? EMPTY_DAY
     const tokens = (add.input ?? 0) + (add.output ?? 0) + (add.cacheRead ?? 0) + (add.cacheWrite ?? 0)
     const models = { ...day.models }
-    if (add.model && (add.tasks || add.usd || tokens)) {
+    if (add.model && (add.tasks || add.usd || tokens || add.aiMs)) {
       const m = models[add.model] ?? { tasks: 0, usd: 0 }
-      models[add.model] = { tasks: m.tasks + (add.tasks ?? 0), usd: m.usd + (add.usd ?? 0), tokens: (m.tokens ?? 0) + tokens }
+      models[add.model] = {
+        tasks: m.tasks + (add.tasks ?? 0), usd: m.usd + (add.usd ?? 0), tokens: (m.tokens ?? 0) + tokens, ms: (m.ms ?? 0) + (add.aiMs ?? 0),
+      }
+    }
+    // The turn's time, spread over the local hours it ran in (it ended now). A turn that began
+    // yesterday keeps only today's part in today's hours.
+    const hours = [...(day.hours ?? Array.from({ length: 24 }, () => 0))]
+    let left = add.aiMs ?? 0
+    let end = now.getTime()
+    while (left > 0) {
+      const hourStart = new Date(end)
+      hourStart.setMinutes(0, 0, 0)
+      if (hourStart.getDate() !== now.getDate()) break
+      const part = Math.min(left, end - hourStart.getTime() + 1)
+      hours[hourStart.getHours()] = (hours[hourStart.getHours()] ?? 0) + part
+      left -= part
+      end = hourStart.getTime() - 1
     }
     const projects = { ...day.projects }
     if (add.project && add.tasks) projects[add.project] = (projects[add.project] ?? 0) + add.tasks
@@ -1490,6 +1633,8 @@ async function recordReport($: Engine, add: Partial<ReportDay> & { model?: strin
       models,
       projects,
       projectTokens,
+      hours,
+      longestMs: add.tasks ? Math.max(day.longestMs ?? 0, add.aiMs ?? 0) : day.longestMs ?? 0,
     }
     await $.store.set(key, { ...year, [dayKey(now)]: next })
   } catch {}
@@ -1504,16 +1649,154 @@ function turnTokens(u: { input_tokens: number; output_tokens: number; cache_read
   }
 }
 
-/** The days of a tab, oldest first, each with its local date. */
-async function reportDays($: Engine, tab: 'today' | 'week' | 'month' | 'year', at: number): Promise<{ date: Date; day: ReportDay | null }[]> {
-  const today = localNoon(at)
-  const count = tab === 'today' ? 1 : tab === 'week' ? 7 : tab === 'month' ? 30
-    : Math.round((today.getTime() - new Date(today.getFullYear(), 0, 1, 12).getTime()) / 86_400_000) + 1
-  const dates = Array.from({ length: count }, (_, i) => { const d = new Date(today); d.setDate(d.getDate() - (count - 1 - i)); return d })
+type ReportTab = 'today' | 'week' | 'month' | 'year'
+type DayEntry = { date: Date; day: ReportDay | null }
+
+/** `count` days ending on the day of `endAt`, oldest first, each with its local date. */
+async function reportRange($: Engine, endAt: number, count: number): Promise<DayEntry[]> {
+  const end = localNoon(endAt)
+  const dates = Array.from({ length: count }, (_, i) => { const d = new Date(end); d.setDate(d.getDate() - (count - 1 - i)); return d })
   const years = [...new Set(dates.map(d => d.getFullYear()))]
   const stored = new Map(await Promise.all(years.map(async y => [y, ((await $.store.get(reportKey(y))) as ReportYear | undefined) ?? {}] as const)))
   return dates.map(date => ({ date, day: stored.get(date.getFullYear())?.[dayKey(date)] ?? null }))
 }
+
+/** The days of a tab ending on the day of `at`, oldest first: the year's run from its January 1. */
+async function reportDays($: Engine, tab: ReportTab, at: number): Promise<DayEntry[]> {
+  const today = localNoon(at)
+  const count = tab === 'today' ? 1 : tab === 'week' ? 7 : tab === 'month' ? 30
+    : Math.round((today.getTime() - new Date(today.getFullYear(), 0, 1, 12).getTime()) / 86_400_000) + 1
+  return reportRange($, at, count)
+}
+
+/** When a tab's period ends, `offset` periods back (← →). A past year ends on its December 31. */
+function reportPeriodAt(tab: ReportTab, at: number, offset: number): number {
+  if (offset <= 0) return at
+  const d = localNoon(at)
+  if (tab === 'year') return new Date(d.getFullYear() - offset, 11, 31, 12).getTime()
+  d.setDate(d.getDate() - offset * (tab === 'today' ? 1 : tab === 'week' ? 7 : 30))
+  return d.getTime()
+}
+
+/** When the period before ends: for a year, the same date a year earlier, so a year so far meets the same days. */
+function reportPrevAt(tab: ReportTab, periodAt: number): number {
+  const d = localNoon(periodAt)
+  if (tab === 'year') d.setFullYear(d.getFullYear() - 1)
+  else d.setDate(d.getDate() - (tab === 'today' ? 1 : tab === 'week' ? 7 : 30))
+  return d.getTime()
+}
+
+/**
+ * A day's AI time by model. Days before v1.0.16 kept one total: it is split by each model's tasks
+ * (or its cost, on a day of helpers alone).
+ */
+function dayModelMs(day: ReportDay): Record<string, number> {
+  const entries = Object.entries(day.models)
+  const out: Record<string, number> = {}
+  let kept = 0
+  for (const [m, v] of entries) if (v.ms) { out[m] = v.ms; kept += v.ms }
+  const rest = day.aiMs - kept
+  if (rest > day.aiMs * 0.01) {
+    const pool = entries.filter(([, v]) => !v.ms)
+    let weights = pool.map(([, v]) => v.tasks)
+    if (!weights.some(w => w > 0)) weights = pool.map(([, v]) => v.usd)
+    const total = weights.reduce((a, b) => a + b, 0)
+    if (total > 0) pool.forEach(([m], i) => { out[m] = (out[m] ?? 0) + (rest * weights[i]!) / total })
+  }
+  return out
+}
+
+type ReportSum = {
+  tasks: number; aiMs: number; usd: number; tokens: number
+  input: number; cacheRead: number; cacheWrite: number; weighted: number
+  /** The longest task, and whether every working day of the stretch kept one (days before v1.0.16 did not). */
+  longestMs: number
+  isLongestKnown: boolean
+  sessions: Set<number>
+  models: Record<string, { tasks: number; usd: number; tokens: number; ms: number }>
+  projects: Record<string, number>
+  projectTokens: Record<string, number>
+  /** AI time by hour of the day, and whether any day of the stretch kept it. */
+  hours: number[]
+  hasHours: boolean
+  /** Models and projects whose tokens are partly an estimate (days before v1.0.10). */
+  guessed: Set<string>
+  guessedProjects: Set<string>
+}
+
+/** A stretch of days added up. */
+function reportSum(days: DayEntry[]): ReportSum {
+  const t: ReportSum = {
+    tasks: 0, aiMs: 0, usd: 0, tokens: 0, input: 0, cacheRead: 0, cacheWrite: 0, weighted: 0, longestMs: 0, isLongestKnown: true,
+    sessions: new Set(), models: {}, projects: {}, projectTokens: {},
+    hours: Array.from({ length: 24 }, () => 0), hasHours: false, guessed: new Set(), guessedProjects: new Set(),
+  }
+  for (const { day } of days) {
+    if (!day) continue
+    // The day's tokens not kept per model or project (days before v1.0.10) are split by its tasks:
+    // exact where one model or project did all of it, an estimate (~) where several shared it.
+    const dayTokens = day.input + day.output + day.cacheRead + day.cacheWrite
+    const spread = <V,>(entries: [string, V][], kept: (v: V) => number, tasks: (v: V) => number, into: Record<string, number>, guessed: Set<string>) => {
+      const rest = dayTokens - entries.reduce((n, [, v]) => n + kept(v), 0)
+      const allTasks = entries.reduce((n, [, v]) => n + tasks(v), 0)
+      const shared = entries.filter(([, v]) => tasks(v) > 0)
+      for (const [k, v] of entries) {
+        const extra = rest > dayTokens * 0.01 && allTasks > 0 ? (rest * tasks(v)) / allTasks : 0
+        into[k] = (into[k] ?? 0) + kept(v) + extra
+        if (extra > 0 && shared.length > 1) guessed.add(k)
+      }
+    }
+    const modelTokens: Record<string, number> = {}
+    spread(Object.entries(day.models), v => v.tokens ?? 0, v => v.tasks, modelTokens, t.guessed)
+    const modelMs = dayModelMs(day)
+    for (const [m, v] of Object.entries(day.models)) {
+      const cur = t.models[m] ?? { tasks: 0, usd: 0, tokens: 0, ms: 0 }
+      t.models[m] = { tasks: cur.tasks + v.tasks, usd: cur.usd + v.usd, tokens: cur.tokens + (modelTokens[m] ?? 0), ms: cur.ms + (modelMs[m] ?? 0) }
+    }
+    for (const [p, n] of Object.entries(day.projects)) t.projects[p] = (t.projects[p] ?? 0) + n
+    const names = [...new Set([...Object.keys(day.projects), ...Object.keys(day.projectTokens ?? {})])]
+    spread(names.map(p => [p, p] as [string, string]), p => day.projectTokens?.[p] ?? 0, p => day.projects[p] ?? 0, t.projectTokens, t.guessedProjects)
+    for (const id of day.sessions) t.sessions.add(id)
+    if (day.hours) {
+      t.hasHours = true
+      day.hours.forEach((ms, h) => { t.hours[h] = (t.hours[h] ?? 0) + ms })
+    }
+    t.tasks += day.tasks
+    t.aiMs += day.aiMs
+    t.usd += day.usd
+    t.tokens += dayTokens
+    t.input += day.input
+    t.cacheRead += day.cacheRead
+    t.cacheWrite += day.cacheWrite
+    t.weighted += day.weighted
+    t.longestMs = Math.max(t.longestMs, day.longestMs ?? 0)
+    if (day.tasks > 0 && !day.longestMs) t.isLongestKnown = false
+  }
+  return t
+}
+
+/** Splits `cells` whole cells between the weights, by largest remainder, so they add up exactly. */
+function spreadCells(weights: number[], cells: number): number[] {
+  const total = weights.reduce((a, b) => a + b, 0)
+  if (total <= 0 || cells <= 0) return weights.map(() => 0)
+  const raw = weights.map(w => (w / total) * cells)
+  const out = raw.map(Math.floor)
+  let left = cells - out.reduce((a, b) => a + b, 0)
+  for (const [, i] of raw.map((r, i) => [r - Math.floor(r), i] as const).sort((a, b) => b[0] - a[0])) {
+    if (left <= 0) break
+    out[i] = out[i]! + 1
+    left -= 1
+  }
+  return out
+}
+
+/** A model's color in the report, the same on every tab: Opus indigo, Sonnet sky, Haiku green, Fable pink. */
+const reportModelColor = (model: string, i: number) => /opus/i.test(model) ? '#6a6ae4' : /sonnet/i.test(model) ? '#5bb6ee'
+  : /haiku/i.test(model) ? '#4fb38a' : /fable/i.test(model) ? '#e34a9e' : REPORT_COLORS[i % REPORT_COLORS.length]!
+const REPORT_PROJECT_COLORS = ['#EE9D5B', '#e34a9e', '#F7D35C', '#4fb38a', '#5bb6ee', '#6a6ae4']
+/** Two `#rrggbb` colors mixed, `t` of the way from `a` to `b`. */
+const mixColor = (a: string, b: string, t: number) => `#${[1, 3, 5].map(i =>
+  Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('')}`
 
 /** Days in a row with work, ending today (or yesterday, before today's first task). */
 function reportStreak(days: { day: ReportDay | null }[]): number {
@@ -1533,6 +1816,7 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 
 async function openReport($: Engine) {
   await update($, nextSteps, (s): NextState => ({ ...s, isOpen: false }))
+  await update($, reportOffset, () => 0)
   await $.ui.open({ id: REPORT_PANE, title: 'Report', closeOnEscape: true }).catch(() => {})
 }
 
@@ -1838,7 +2122,9 @@ async function afterCompact($: Engine, cwd: string, messages: readonly { text: s
   // The status line keeps the last response's count until the next one: count the compacted conversation here (locally, free).
   try {
     const u = await $.session.usage({ breakdown: 'summary' })
-    const tokens = tokensAfter ?? u.context.breakdown?.totalTokens
+    // The breakdown counts the whole window (system prompt, tools, memory, messages), as Claude's own meter does.
+    // tokensAfter counts only the compacted messages, so it reads low: a fallback when no breakdown came back.
+    const tokens = u.context.breakdown?.totalTokens ?? tokensAfter
     if (tokens !== undefined) {
       preCompactTokens = u.context.tokens ?? null
       const window = u.context.window || null
@@ -1883,8 +2169,10 @@ export const register: Register = on => {
   let reportedCost: number | null = null // the conversation's cost when the report last counted it
 
   on('session.start', async ($, e, next) => {
-    cwd = e.cwd
-    startFolder = e.cwd
+    // The project root, not e.cwd: e.cwd follows Claude's shell cd, so a reload mid-conversation
+    // would read launch.json, package.json and the git repo from a subfolder (web-polish: port 3000).
+    cwd = (await $.session.root().catch(() => '')) || e.cwd
+    startFolder = cwd
     isTurnRunning = false
     isPingTurn = false
     await update($, cache, x => (x.keepWarm || x.warmPings ? { ...x, keepWarm: false, warmPings: 0 } : x))
@@ -1974,10 +2262,8 @@ export const register: Register = on => {
     // A keep-warm ping: none of your prompt's bookkeeping (saved prompts, panels, task count).
     if (e.origin.kind === 'plugin' && e.text === KEEP_WARM_TEXT) {
       isPingTurn = true
-      isTurnRunning = true
       return next(e)
     }
-    isTurnRunning = true
     if (cwd && e.text.trim() && !e.text.startsWith('/')) {
       const key = storeKey(cwd)
       const stored = ((await $.store.get(key)) as Stored | undefined) ?? { lastAt: 0, prompts: [] }
@@ -2125,6 +2411,8 @@ export const register: Register = on => {
   on('turn.step', async function* ($, e, next) {
     if (!e.agentId) {
       lastRequestAt = await $.clock.now()
+      isTurnRunning = true
+      turnRunningSince = lastRequestAt
       if (e.effort !== undefined) lastEffort = String(e.effort)
     }
     return yield* next(e)
@@ -2168,8 +2456,6 @@ export const register: Register = on => {
   // The app (re)attached to the session, e.g. after a rewind or a reconnect: draw the strip again now.
   on('session.attach', async ($, e, next) => {
     const result = await next(e)
-    // Coming back to a session: keep warm starts off, as in a new one.
-    await update($, cache, x => (x.keepWarm || x.warmPings ? { ...x, keepWarm: false, warmPings: 0 } : x))
     $.clock.after(500, () => void update($, now, () => Date.now()))
     return result
   })
@@ -2411,6 +2697,7 @@ export const register: Register = on => {
     ])
     const demoLevel = (await read($, demo)) as DemoLevel | null
     const changesOpen = await read($, isChangesOpen)
+    const isPickerOpen = (await read($, devPicker)) !== null
     const ag = await read($, agents)
     const agentsOpen = ag.isOpen
     const runningHelpers = ag.helpers.filter(helper => helper.status === 'running').length
@@ -2449,6 +2736,18 @@ export const register: Register = on => {
         void refreshGit($)
       }
       await update($, isChangesOpen, () => isOpening)
+    })()
+
+    // ⇄ on the dev part's hover: the server picker in a row under the strip, the other panels closed.
+    const toggleDevPicker = () => void (async () => {
+      const isOpening = !(await read($, devPicker))
+      if (isOpening) {
+        await update($, nextSteps, (s): NextState => ({ ...s, isOpen: false }))
+        await update($, stripMenu, () => false)
+        await update($, agents, a => ({ ...a, isOpen: false }))
+        await update($, isChangesOpen, () => false)
+      }
+      await update($, devPicker, () => (isOpening ? { isTyping: false } : null))
     })()
 
     // git
@@ -2505,12 +2804,16 @@ export const register: Register = on => {
           : d.status === 'up' ? `http://localhost:${d.port}`
           : d.status === 'starting' ? `localhost:${d.port}`
           : d.status === 'down' ? `localhost:${d.port} is not running` : '',
-        // While it runs: ■ stops it, ↻ stops and starts it again.
-        detailButtons: d.status === 'up' || d.status === 'error' || d.status === 'starting' ? [
-          { label: '■', plain: true as const, onPress: () => void stopDev($, cwd) },
-          { label: '↻', plain: true as const, onPress: () => void restartDev($, cwd) },
-        ] : undefined,
+        // While it runs: ■ stops it, ↻ stops and starts it again. Always: ⇄ picks another server or port.
+        detailButtons: [
+          ...(d.status === 'up' || d.status === 'error' || d.status === 'starting' ? [
+            { label: '■', plain: true as const, onPress: () => void stopDev($, cwd) },
+            { label: '↻', plain: true as const, onPress: () => void restartDev($, cwd) },
+          ] : []),
+          { label: '⇄', plain: true as const, onPress: toggleDevPicker },
+        ],
         detailMode: 'push',
+        isDetailShown: isPickerOpen, // ⇄ stays out while its panel is open, to close it again
       })
     }
 
@@ -2795,9 +3098,11 @@ export const register: Register = on => {
         </Box>
       </Box>
     )
+    // ⇄'s server picker: a panel under the strip, drawn below with the others (rows, rule, actions).
+    const picker = demoLevel ? null : await read($, devPicker)
     // A question in a row under the strip (Ship, resend): its options, the first one primary, and Cancel.
     const ask = demoLevel ? null : await read($, rowAsk)
-    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen && ask) {
+    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen && !picker && ask) {
       return (
         <Box flexDirection="column">
           {strip}
@@ -2813,7 +3118,7 @@ export const register: Register = on => {
     }
     // The handoff, one step at a time in a row under the strip: Write / Cancel, then start over from it or keep going.
     const step = demoLevel ? null : await read($, handoffStep)
-    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen && step) {
+    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen && !picker && step) {
       const close = () => void update($, handoffStep, () => null)
       return (
         <Box flexDirection="column">
@@ -2835,7 +3140,7 @@ export const register: Register = on => {
         </Box>
       )
     }
-    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen) return strip
+    if (!n.isOpen && !isMenuOpen && !changesOpen && !agentsOpen && !picker) return strip
 
     // The slide-up: picks fill the prompt (never send), 1–4 / s / 0 as hotkeys.
     const pick = (text: string) => {
@@ -3037,6 +3342,60 @@ export const register: Register = on => {
       )
     }
 
+    // Dev server (⇄ on the dev part's hover): every server the project can run, one row each (● the
+    // one in use, its port, where it comes from), then a port of your own, back to Auto, close.
+    if (picker && !n.isOpen) {
+      const stripElements = $.ui.resolve(e)
+      const Input = 'Input' in stripElements ? stripElements.Input : null
+      const [all, current, pick] = await Promise.all([
+        devCandidates($, cwd), detectDev($, cwd),
+        $.store.get(devPickKey(cwd)).catch(() => undefined) as Promise<DevPick | undefined>,
+      ])
+      const closePicker = () => void update($, devPicker, () => null)
+      const usePort = (value: string) => {
+        const port = Number(value.trim())
+        if (!Number.isInteger(port) || port < 1 || port > 65535) { $.ui.toast('A port is a whole number from 1 to 65535'); return }
+        if (current) void pickDev($, cwd, { id: current.id, port })
+      }
+      // Fixed-width cells, so the ports and sources line up where the font is proportional (desktop).
+      const nameW = Math.max(10, Math.min(28, Math.max(...all.map(c => c.name.length), 0) + 2))
+      const portW = 7
+      const source = (c: DevCandidate) => (c.id.startsWith('launch:') ? 'launch.json' : 'npm run dev')
+      const action = (key: string, label: string, onPress: () => void) => <Button key={key} plain label={label} onPress={onPress} />
+      return (
+        <Box flexDirection="column">
+          {strip}
+          {title('dev server', pick ? 'picked · saved for this project' : 'auto · the first one found')}
+          {all.length === 0 && note('none found: add .claude/launch.json or a "dev" script')}
+          {all.map((c, i) => {
+            const isCurrent = current?.id === c.id
+            const port = isCurrent ? current.port : c.port
+            const isLive = isCurrent && d.status === 'up'
+            return (
+              <Box key={`dev-${i}`} flexDirection="row" marginLeft={2} gap={1}>
+                <Button key={`dev-${i}-b`} plain label="›" onPress={() => void pickDev($, cwd, { id: c.id })} />
+                <Text color={isCurrent ? 'success' : undefined} dimColor={!isCurrent}>{isCurrent ? '●' : '○'}</Text>
+                <Box width={nameW} flexShrink={0}><Text wrap="truncate" dimColor={!isCurrent}>{c.name}</Text></Box>
+                <Box width={portW} flexShrink={0}><Text color={isLive ? 'success' : isCurrent ? 'warning' : undefined} dimColor={!isCurrent}>{`:${port}`}</Text></Box>
+                <Text dimColor wrap="truncate">{source(c)}</Text>
+              </Box>
+            )
+          })}
+          {picker.isTyping && Input && current && (
+            <Box marginLeft={4} marginTop={1}>
+              <Input key="dev-port-input" placeholder={`port for ${current.name}, then Enter`} autoFocus submitLabel="use" onSubmit={usePort} />
+            </Box>
+          )}
+          {rule}
+          <Box flexDirection="row" gap={2} marginLeft={2}>
+            {Input && current && action('dev-port', '› other port', () => void update($, devPicker, () => ({ isTyping: true })))}
+            {pick && action('dev-auto', '› auto', () => void pickDev($, cwd, null))}
+            {action('dev-close', '› close', closePicker)}
+          </Box>
+        </Box>
+      )
+    }
+
     // Screen 2: three model suggestions. Generated once per turn; reopening shows the same three.
     if (n.view === 'suggest') {
       return (
@@ -3141,57 +3500,62 @@ export const register: Register = on => {
 
   // ── the report pane ───────────────────────────────────────────
   on('ui.render', { component: 'Pane', requestId: REPORT_PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const [tab, by, at] = await Promise.all([read($, reportTab), read($, reportBy), $.clock.now()])
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button } = elements
+    // The desktop draws SVG: there the report is one drawing, as the design has it; the terminal builds it from cells.
+    const Svg = 'Svg' in elements ? elements.Svg : null
+    const [tab, by, offset, at] = await Promise.all([read($, reportTab), read($, reportBy), read($, reportOffset), $.clock.now()])
     const width = Math.max(32, Math.min(96, ((e.props as { bodyColumns?: number }).bodyColumns ?? 72) - 4))
-    const days = await reportDays($, tab, at)
-    const sum = days.reduce((t, { day }) => {
-      if (!day) return t
-      // The day's tokens not kept per model or project (days before v1.0.10) are split by its tasks:
-      // exact where one model or project did all of it, an estimate (~) where several shared it.
-      const dayTokens = day.input + day.output + day.cacheRead + day.cacheWrite
-      const spread = <V,>(entries: [string, V][], kept: (v: V) => number, tasks: (v: V) => number, into: Record<string, number>, guessed: Set<string>) => {
-        const rest = dayTokens - entries.reduce((n, [, v]) => n + kept(v), 0)
-        const allTasks = entries.reduce((n, [, v]) => n + tasks(v), 0)
-        const shared = entries.filter(([, v]) => tasks(v) > 0)
-        for (const [k, v] of entries) {
-          const extra = rest > dayTokens * 0.01 && allTasks > 0 ? (rest * tasks(v)) / allTasks : 0
-          into[k] = (into[k] ?? 0) + kept(v) + extra
-          if (extra > 0 && shared.length > 1) guessed.add(k)
-        }
-      }
-      const modelTokens: Record<string, number> = {}
-      spread(Object.entries(day.models), v => v.tokens ?? 0, v => v.tasks, modelTokens, t.guessed)
-      for (const [m, v] of Object.entries(day.models)) {
-        const cur = t.models[m] ?? { tasks: 0, usd: 0, tokens: 0 }
-        t.models[m] = { tasks: cur.tasks + v.tasks, usd: cur.usd + v.usd, tokens: cur.tokens + (modelTokens[m] ?? 0) }
-      }
-      for (const [p, n] of Object.entries(day.projects)) t.projects[p] = (t.projects[p] ?? 0) + n
-      const names = [...new Set([...Object.keys(day.projects), ...Object.keys(day.projectTokens ?? {})])]
-      spread(names.map(p => [p, p] as [string, string]), p => day.projectTokens?.[p] ?? 0, p => day.projects[p] ?? 0, t.projectTokens, t.guessedProjects)
-      for (const id of day.sessions) t.sessions.add(id)
-      return {
-        ...t, tasks: t.tasks + day.tasks, aiMs: t.aiMs + day.aiMs, usd: t.usd + day.usd,
-        tokens: t.tokens + day.input + day.output + day.cacheRead + day.cacheWrite,
-        cacheRead: t.cacheRead + day.cacheRead, weighted: t.weighted + day.weighted,
-      }
-    }, { tasks: 0, aiMs: 0, usd: 0, tokens: 0, cacheRead: 0, weighted: 0, sessions: new Set<number>(), models: {} as Record<string, { tasks: number; usd: number; tokens: number }>, projects: {} as Record<string, number>, projectTokens: {} as Record<string, number>, guessed: new Set<string>(), guessedProjects: new Set<string>() })
+    const periodAt = reportPeriodAt(tab, at, offset)
+    // The period, the one before it (for the ▲ ▼), its last 7 days (Today's chart) and two years back (records, streaks).
+    const [days, prevDays, weekDays, history] = await Promise.all([
+      reportDays($, tab, periodAt), reportDays($, tab, reportPrevAt(tab, periodAt)), reportRange($, periodAt, 7), reportRange($, periodAt, 730),
+    ])
+    const sum = reportSum(days)
+    const prev = reportSum(prevDays)
     // What the tokens read from cache would have cost at the full input price, less what they did cost:
     // 0.9 of an input token each, at the price the period's own cost and tokens work out to.
     const cacheSaved = sum.weighted > 0 ? (sum.cacheRead * 0.9 * sum.usd) / sum.weighted : 0
+    const promptTokens = sum.input + sum.cacheRead + sum.cacheWrite
+    const cacheHit = (s: { input: number; cacheRead: number; cacheWrite: number }) => {
+      const all = s.input + s.cacheRead + s.cacheWrite
+      return all > 0 ? Math.round((s.cacheRead / all) * 100) : null
+    }
     const first = days[0]!.date
     const last = days[days.length - 1]!.date
+    const isByTokens = by === 'tokens'
+    const GRAD_FROM = '#6a6ae4'
+    const GRAD_TO = '#e34a9e'
+    const TRACK = '#2e2e40'
+    const GOOD = '#4fb38a'
+    const BAD = '#e5534b'
+
+    // ── words ──
     const dateLabel = tab === 'today'
       ? `${WEEKDAYS[last.getDay()]}, ${MONTHS[last.getMonth()]} ${last.getDate()}`
       : `${MONTHS[first.getMonth()]} ${first.getDate()} - ${MONTHS[last.getMonth()]} ${last.getDate()}${tab === 'year' ? `, ${last.getFullYear()}` : ''}`
-    const titles = { today: "TODAY'S WORK", week: 'THIS WEEK', month: 'LAST 30 DAYS', year: `${last.getFullYear()} SO FAR` } as const
-    const tabs = (['today', 'week', 'month', 'year'] as const).map(t => (
-      <Button key={`rep-${t}`} variant={t === tab ? 'primary' : undefined} label={t[0]!.toUpperCase() + t.slice(1)} onPress={() => void update($, reportTab, () => t)} />
-    ))
-    // What the rows count: tasks (with the price), or tokens.
-    const byButtons = (['tasks', 'tokens'] as const).map(b => (
-      <Button key={`rep-by-${b}`} variant={b === by ? 'primary' : undefined} label={b[0]!.toUpperCase() + b.slice(1)} onPress={() => void update($, reportBy, () => b)} />
-    ))
+    const title = tab === 'today'
+      ? offset === 0 ? "TODAY'S WORK" : offset === 1 ? 'YESTERDAY' : `${WEEKDAYS[last.getDay()]!.toUpperCase()}, ${MONTHS[last.getMonth()]!.toUpperCase()} ${last.getDate()}`
+      : tab === 'week' ? offset === 0 ? 'THIS WEEK' : offset === 1 ? 'LAST WEEK' : `${offset} WEEKS AGO`
+      : tab === 'month' ? offset === 0 ? 'LAST 30 DAYS' : `30 DAYS TO ${MONTHS[last.getMonth()]!.toUpperCase()} ${last.getDate()}`
+      : offset === 0 ? `${last.getFullYear()} SO FAR` : String(last.getFullYear())
+    const vsLabel = tab === 'today' ? (offset === 0 ? 'vs yesterday' : 'vs the day before')
+      : tab === 'week' ? (offset === 0 ? 'vs last week' : 'vs the week before')
+      : tab === 'month' ? 'vs the 30 days before'
+      : offset === 0 ? `vs ${last.getFullYear() - 1} by this date` : `vs ${last.getFullYear() - 1}`
+    const tasksText = (n: number) => `${n} task${n === 1 ? '' : 's'}`
+    const tokensText = (n: number, isGuessed: boolean) => (n > 0 ? `${isGuessed ? '~' : ''}${tokensShort(n)} tokens` : 'no tokens')
+    const hourLabel = (hr: number) => `${String(hr).padStart(2, '0')}:00`
+    const compactTime = (ms: number) => (ms >= 3_600_000 ? `${+(ms / 3_600_000).toFixed(1)}h` : `${Math.max(1, Math.round(ms / 60_000))}m`)
+    /** ▲ or ▼ and the change in percent, green where the change is good; nothing without a figure to compare with. */
+    const delta = (cur: number, before: number, isUpGood: boolean) => {
+      if (before <= 0) return null
+      const pct = Math.round(((cur - before) / before) * 100)
+      if (pct === 0) return null
+      return <Text color={pct > 0 === isUpGood ? GOOD : BAD}>{`${pct > 0 ? '▲' : '▼'} ${Math.abs(pct)}%`}</Text>
+    }
+
+    // ── drawing pieces ──
     // A line of exactly `w` cells (or the rest of the row): drawn long, clipped by its Box, so it never wraps
     // where the font's dashes are not one cell wide (the desktop app).
     const line = (key: string, w: number | null, char: string, color?: string, isDim = true) => (
@@ -3200,135 +3564,767 @@ export const register: Register = on => {
         <Text color={color} dimColor={isDim && !color} wrap="wrap">{char.repeat(Math.max(1, (w ?? width) * 2))}</Text>
       </Box>
     )
-    const heading = (text: string) => (
+    const gradientText = (text: string) => (
+      <Text bold>{[...text].map((ch, i, all) => <Text color={mixColor(GRAD_FROM, GRAD_TO, all.length > 1 ? i / (all.length - 1) : 0)}>{ch}</Text>)}</Text>
+    )
+    // The rule in six pieces stepping from indigo to pink: one colored glyph each would wrap on the desktop.
+    const gradientLine = (key: string, w: number) => (
+      <Box key={key} flexDirection="row" width={w} flexShrink={0}>
+        {spreadCells([1, 1, 1, 1, 1, 1], w).map((cw, i) => (cw > 0 ? line(`${key}-${i}`, cw, '━', mixColor(GRAD_FROM, GRAD_TO, i / 5)) : null))}
+      </Box>
+    )
+    const heading = (text: string, right?: RenderChildren) => (
       <Box flexDirection="row" marginTop={1} gap={1}>
         <Box flexShrink={0}><Text dimColor bold wrap="truncate">{text}</Text></Box>
         {line(`rule-${text}`, null, '─')}
+        {right ? <Box flexShrink={0} flexDirection="row" gap={1}>{right}</Box> : null}
       </Box>
     )
-    // Tiles: three, then two, then one as the pane narrows.
-    const tileCount = width >= 66 ? 3 : width >= 44 ? 2 : 1
-    const tileW = Math.floor((width - (tileCount - 1)) / tileCount)
-    const tile = (key: string, label: string, value: string, note: string, color: string) => (
-      <Box key={key} flexDirection="column" borderStyle="round" borderDimColor width={tileW} paddingX={1}>
-        <Text dimColor bold>{label}</Text>
-        <Text bold color={color}>{value}</Text>
-        <Text dimColor>{note}</Text>
+    const blank = (key: string, w: number) => <Box key={key} width={w} height={1}><Text> </Text></Box>
+    // Five shades for the heatmap and the hours: none, then indigo deepening to gold at the top.
+    const SHADES = ['#262636', '#34347a', '#4d4db8', '#6a6ae4', REPORT_GOLD]
+    const shade = (v: number, top: number) => {
+      if (v <= 0 || top <= 0) return SHADES[0]!
+      const r = v / top
+      return r > 0.85 ? SHADES[4]! : r > 0.55 ? SHADES[3]! : r > 0.25 ? SHADES[2]! : SHADES[1]!
+    }
+
+    // ── header ──
+    const tabs = (['today', 'week', 'month', 'year'] as const).map(t => (
+      <Button key={`rep-${t}`} variant={t === tab ? 'primary' : undefined} label={t[0]!.toUpperCase() + t.slice(1)}
+        onPress={() => void (async () => { await update($, reportTab, () => t); await update($, reportOffset, () => 0) })()} />
+    ))
+    // What the rows count: tasks (with the price), or tokens.
+    const byButtons = (['tasks', 'tokens'] as const).map(b => (
+      <Button key={`rep-by-${b}`} variant={b === by ? 'primary' : undefined}
+        label={b[0]!.toUpperCase() + b.slice(1)} onPress={() => void update($, reportBy, () => b)} />
+    ))
+    const stepButtons = [
+      <Button key="rep-prev" label="←" onPress={() => void update($, reportOffset, o => o + 1)} />,
+      <Button key="rep-next" label="→" dimColor={offset === 0} onPress={() => void update($, reportOffset, o => Math.max(0, o - 1))} />,
+    ]
+
+    // ── tiles: AI time large, then cache, sessions, price and tokens two by two ──
+    const isWide = width >= 66
+    const isMid = width >= 44
+    const bigW = isWide ? Math.floor(width * 0.42) : width
+    const gridW = isWide ? width - bigW - 1 : width
+    const cellW = isMid ? Math.floor((gridW - 1) / 2) : width
+    const timeDelta = delta(sum.aiMs, prev.aiMs, true)
+    const bigTile = (
+      <Box key="t-time" flexDirection="column" borderStyle="round" borderDimColor width={bigW} height={isWide ? 8 : undefined} paddingX={1}>
+        <Text dimColor bold>AI TIME</Text>
+        <Box marginTop={isWide ? 1 : 0}><Text bold size="title" color={REPORT_GOLD}>{hoursShort(sum.aiMs)}</Text></Box>
+        <Box marginTop={isWide ? 1 : 0}>
+          <Text wrap="truncate">{timeDelta
+            ? [timeDelta, <Text dimColor>{` ${vsLabel} (${hoursShort(prev.aiMs)})`}</Text>]
+            : <Text dimColor>Claude working</Text>}</Text>
+        </Box>
       </Box>
     )
-    const tiles = [
-      tile('t-time', 'AI TIME', hoursShort(sum.aiMs), 'Claude working', REPORT_GOLD),
-      tile('t-sessions', 'SESSIONS', String(sum.sessions.size), `${sum.tasks} task${sum.tasks === 1 ? '' : 's'}`, '#6a6ae4'),
-      tile('t-price', 'API PRICE', usdShort(sum.usd), 'at API rates', 'success'),
-    ].slice(0, tileCount)
-    const barMax = Math.max(8, width - 40)
-    const bar = (share: number, color: string) => line(`bar-${color}-${share}`, Math.max(1, Math.round(share * barMax)), '━', color)
-    const isByTokens = by === 'tokens'
-    const models = Object.entries(sum.models)
-      .sort((a, b) => (isByTokens ? b[1].tokens - a[1].tokens : 0) || b[1].tasks - a[1].tasks || b[1].usd - a[1].usd).slice(0, 5)
+    const small = (key: string, label: string, value: RenderChildren) => (
+      <Box key={key} flexDirection="column" borderStyle="round" borderDimColor width={cellW} paddingX={1}>
+        <Text dimColor bold wrap="truncate">{label}</Text>
+        <Text wrap="truncate">{value}</Text>
+      </Box>
+    )
+    const hit = cacheHit(sum)
+    const priceDelta = delta(sum.usd, prev.usd, false)
+    const smallTiles = [
+      small('t-cache', 'SAVED BY CACHE', cacheSaved >= 0.01
+        ? <Text bold color={GOOD}>{`~${usdShort(cacheSaved)}`}</Text>
+        : <Text dimColor>nothing yet</Text>),
+      small('t-sessions', 'SESSIONS', [
+        <Text bold color="#6a6ae4">{String(sum.sessions.size)}</Text>, <Text dimColor>{` · ${tasksText(sum.tasks)}`}</Text>,
+      ]),
+      small('t-price', 'API PRICE', priceDelta ? [<Text bold>{usdShort(sum.usd)}</Text>, ' ', priceDelta] : <Text bold>{usdShort(sum.usd)}</Text>),
+      small('t-tokens', 'TOKENS', [
+        <Text bold>{tokensShort(sum.tokens)}</Text>, <Text dimColor>{hit !== null && promptTokens > 0 ? ` · ${hit}% cached` : ''}</Text>,
+      ]),
+    ]
+    const tilesBlock = isMid ? (
+      <Box flexDirection={isWide ? 'row' : 'column'} gap={isWide ? 1 : 0} marginTop={1}>
+        {bigTile}
+        <Box flexDirection="column" width={gridW}>
+          <Box flexDirection="row" gap={1}>{smallTiles[0]}{smallTiles[1]}</Box>
+          <Box flexDirection="row" gap={1}>{smallTiles[2]}{smallTiles[3]}</Box>
+        </Box>
+      </Box>
+    ) : (
+      <Box flexDirection="column" marginTop={1}>{bigTile}{smallTiles}</Box>
+    )
+
+    // ── the line under the tiles: busiest day, longest task, streak ──
+    const bestDay = days.reduce((a, b) => ((b.day?.aiMs ?? 0) > (a.day?.aiMs ?? 0) ? b : a), days[0]!)
+    const peakHour = sum.hasHours ? sum.hours.reduce((a, v, hr) => (v > (sum.hours[a] ?? 0) ? hr : a), 0) : -1
+    const busiest = tab === 'today'
+      ? (peakHour >= 0 && (sum.hours[peakHour] ?? 0) > 0 ? ['Busiest hour ', hourLabel(peakHour)] : null)
+      : bestDay.day?.aiMs
+        ? ['Busiest day ', tab === 'week' ? WEEKDAYS[bestDay.date.getDay()]! : `${MONTHS[bestDay.date.getMonth()]} ${bestDay.date.getDate()}`]
+        : null
+    const streak = offset === 0 ? reportStreak(history) : 0
+    const facts: [string, string, string][] = [
+      ...(busiest ? [[busiest[0]!, busiest[1]!, ''] as [string, string, string]] : []),
+      ...(sum.longestMs > 0 && sum.isLongestKnown ? [['longest task ', hoursShort(sum.longestMs), ''] as [string, string, string]] : []),
+      ...(streak >= 2 ? [['', `${streak} day streak`, ' 🔥'] as [string, string, string]] : []),
+    ]
+
+    // ── highlights ──
+    // Each a text in three parts, the middle one bold.
+    const highlights: { icon: string; parts: [string, string, string] }[] = []
+    if (tab === 'year') {
+      const months = MONTHS.map((name, m) => ({ name, ms: days.filter(d => d.date.getMonth() === m).reduce((t, d) => t + (d.day?.aiMs ?? 0), 0) }))
+      const best = months.reduce((a, b) => (b.ms > a.ms ? b : a), months[0]!)
+      if (best.ms > 0) highlights.push({ icon: '🏆', parts: ['Best month ', best.name, `, ${hoursShort(best.ms)} of AI time`] })
+    } else if (tab !== 'month') {
+      const recent = history.slice(-30)
+      const recentMax = Math.max(0, ...recent.map(d => d.day?.aiMs ?? 0))
+      const recentActive = recent.filter(d => d.day?.tasks).length
+      const ms = bestDay.day?.aiMs ?? 0
+      if (ms > 0 && ms >= recentMax && recentActive >= 3) {
+        const when = tab === 'today' ? (offset === 0 ? 'today' : `on ${WEEKDAYS[bestDay.date.getDay()]}`) : `on ${WEEKDAYS[bestDay.date.getDay()]}`
+        highlights.push({ icon: '🏆', parts: ['', `New record: ${hoursShort(ms)}`, ` ${when}, your longest day in 30 days`] })
+      }
+    }
+    if (streak >= 2) {
+      let bestStreak = 0
+      let run = 0
+      for (const d of history) { run = d.day?.tasks ? run + 1 : 0; bestStreak = Math.max(bestStreak, run) }
+      highlights.push({ icon: '🔥', parts: streak >= bestStreak
+        ? ['', `${streak} day streak`, ', your best yet']
+        : ['', `${streak} day streak`, ` · ${bestStreak - streak + 1} more beats your best (${bestStreak})`] })
+    }
+    if (tab !== 'year' && hit !== null) {
+      // This period's cache hit against every earlier period of the same length on record.
+      const span = days.length
+      const earlier: number[] = []
+      for (let end = history.length - span; end - span >= 0; end -= span) {
+        const pastHit = cacheHit(reportSum(history.slice(end - span, end)))
+        if (pastHit !== null) earlier.push(pastHit)
+      }
+      if (earlier.length >= 2 && hit > Math.max(...earlier)) {
+        const unit = tab === 'today' ? 'day' : tab === 'week' ? 'week' : '30 days'
+        highlights.push({ icon: '⚡', parts: ['', `Cache hit ${hit}%`, `, your best ${unit} on record`] })
+      }
+    }
+
+    // ── who did the work: a share bar, then each model ──
+    const allModels = Object.entries(sum.models)
+    const modelValue = (v: { tasks: number; tokens: number }) => (isByTokens ? v.tokens : v.tasks)
+    const models = allModels.sort((a, b) => modelValue(b[1]) - modelValue(a[1]) || b[1].usd - a[1].usd).slice(0, 5)
+    const modelTotal = allModels.reduce((t, [, v]) => t + modelValue(v), 0)
+    // Each model keeps one color in the bar, the rows and the chart.
+    const modelOrder = Object.entries(sum.models).sort((a, b) => b[1].ms - a[1].ms || b[1].tasks - a[1].tasks).map(([m]) => m)
+    const colorOf = (m: string) => reportModelColor(m, Math.max(0, modelOrder.indexOf(m)))
+    const shareCells = spreadCells([...models.map(([, v]) => modelValue(v)), Math.max(0, modelTotal - models.reduce((t, [, v]) => t + modelValue(v), 0))], width)
+    const shareBar = (
+      <Box flexDirection="row" width={width} height={1}>
+        {models.map(([m], i) => (shareCells[i]! > 0
+          ? <Box key={`rep-share-${m}`} width={shareCells[i]!} height={1} backgroundColor={colorOf(m)}><Text> </Text></Box>
+          : null))}
+        {shareCells[models.length]! > 0 && <Box key="rep-share-rest" width={shareCells[models.length]!} height={1} backgroundColor={TRACK}><Text> </Text></Box>}
+      </Box>
+    )
+    const modelRows = models.map(([m, v]) => {
+      const pct = modelTotal > 0 ? Math.round((modelValue(v) / modelTotal) * 100) : 0
+      return (
+        <Box key={`rep-m-${m}`} flexDirection="row" gap={1}>
+          <Text color={colorOf(m)}>●</Text>
+          <Box width={14} flexShrink={0}><Text bold wrap="truncate">{shortModel(m)}</Text></Box>
+          {width >= 60 && <Box width={16} flexShrink={0}><Text dimColor wrap="truncate">{v.tasks > 0 ? `${usdShort(v.usd / v.tasks)} / task` : ''}</Text></Box>}
+          <Box flexGrow={1} justifyContent="flex-end"><Text dimColor>{pct === 0 && modelValue(v) > 0 ? '<1%' : `${pct}%`}</Text></Box>
+          <Box width={24} flexShrink={0} justifyContent="flex-end">
+            <Text bold wrap="truncate">{`${isByTokens ? tokensText(v.tokens, sum.guessed.has(m)) : tasksText(v.tasks)} · ${usdShort(v.usd)}`}</Text>
+          </Box>
+        </Box>
+      )
+    })
+
+    // ── where it went: each project on a track, its days as a sparkline, its change ──
     const projectNames = [...new Set([...Object.keys(sum.projects), ...Object.keys(sum.projectTokens)])]
-    const projects = projectNames
-      .map(p => [p, { tasks: sum.projects[p] ?? 0, tokens: sum.projectTokens[p] ?? 0 }] as const)
-      .filter(([, v]) => (isByTokens ? v.tokens || v.tasks : v.tasks))
-      .sort((a, b) => (isByTokens ? b[1].tokens - a[1].tokens : 0) || b[1].tasks - a[1].tasks).slice(0, 5)
-    const topTasks = Math.max(1, ...models.map(([, v]) => v.tasks), ...projects.map(([, v]) => v.tasks))
-    const topTokens = Math.max(1, ...models.map(([, v]) => v.tokens), ...projects.map(([, v]) => v.tokens))
-    const share = (v: { tasks: number; tokens: number }) => (isByTokens ? v.tokens / topTokens : v.tasks / topTasks)
-    const tasksText = (n: number) => `${n} task${n === 1 ? '' : 's'}`
-    const tokensText = (n: number, isGuessed: boolean) => (n > 0 ? `${isGuessed ? '~' : ''}${tokensShort(n)} tokens` : 'no tokens')
-    const isAnyGuessed = models.some(([m]) => sum.guessed.has(m)) || projects.some(([p]) => sum.guessedProjects.has(p))
-    const row = (key: string, color: string, name: string, share: number, right: string) => (
-      <Box key={key} flexDirection="row" gap={1}>
-        <Text color={color}>●</Text>
-        <Box width={18} flexShrink={0}><Text wrap="truncate">{name}</Text></Box>
-        <Box width={barMax} flexShrink={0}>{bar(share, color)}</Box>
-        <Box flexGrow={1} justifyContent="flex-end"><Text wrap="truncate">{right}</Text></Box>
-      </Box>
-    )
-    // The chart: AI time per day (the last 7 for Today and Week, 30 for Month), per month for the year.
-    const buckets = tab === 'year'
-      ? MONTHS.map((name, m) => ({
-          label: name,
-          ms: days.filter(d => d.date.getMonth() === m).reduce((t, d) => t + (d.day?.aiMs ?? 0), 0),
-          isNow: m === last.getMonth(), isFuture: m > last.getMonth(),
+    const projectValue = (p: string, s: ReportSum) => (isByTokens ? s.projectTokens[p] ?? 0 : s.projects[p] ?? 0)
+    const projects = projectNames.filter(p => projectValue(p, sum) > 0).sort((a, b) => projectValue(b, sum) - projectValue(a, sum)).slice(0, 5)
+    const topProject = Math.max(1, ...projects.map(p => projectValue(p, sum)))
+    const sparkGroups: DayEntry[][] = tab === 'year'
+      ? MONTHS.slice(0, last.getMonth() + 1).map((_, m) => days.filter(d => d.date.getMonth() === m))
+      : tab === 'month' ? Array.from({ length: 10 }, (_, i) => days.slice(i * 3, i * 3 + 3))
+      : weekDays.map(d => [d])
+    const BLOCKS = '▁▂▃▄▅▆▇█'
+    const spark = (p: string, color: string) => {
+      const vals = sparkGroups.map(g => g.reduce((t, { day }) => t + (day ? (isByTokens ? day.projectTokens?.[p] ?? 0 : day.projects[p] ?? 0) : 0), 0))
+      const top = Math.max(0, ...vals)
+      // One Box a cell, so the glyphs line up whatever their width in the desktop's font.
+      return (
+        <Box flexDirection="row" width={vals.length} flexShrink={0}>
+          {vals.map((v, i) => (
+            <Box key={`spk-${p}-${i}`} width={1} height={1} overflow="hidden">
+              <Text color={v > 0 ? color : '#3a3a55'}>{v > 0 && top > 0 ? BLOCKS[Math.min(7, Math.max(0, Math.ceil((v / top) * 8) - 1))] : ' '}</Text>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+    const showSpark = width >= 70
+    const showDelta = width >= 56 && (prev.tasks > 0 || prev.tokens > 0)
+    const sparkW = sparkGroups.length
+    const fixedParts = [1, 14, ...(showSpark ? [sparkW] : []), ...(showDelta ? [6] : []), 12]
+    const trackW = Math.max(6, width - fixedParts.reduce((a, b) => a + b, 0) - fixedParts.length)
+    const projectRows = projects.map((p, i) => {
+      const color = REPORT_PROJECT_COLORS[i % REPORT_PROJECT_COLORS.length]!
+      const cur = projectValue(p, sum)
+      const before = projectValue(p, prev)
+      const filledW = Math.max(1, Math.round((cur / topProject) * trackW))
+      const change = before <= 0 ? <Text color={GOOD}>new</Text> : delta(cur, before, true)
+      return (
+        <Box key={`rep-p-${p}`} flexDirection="row" gap={1}>
+          <Text color={color}>●</Text>
+          <Box width={14} flexShrink={0}><Text bold wrap="truncate">{baseName(p)}</Text></Box>
+          <Box width={trackW} flexShrink={0} flexDirection="row">
+            <Box width={filledW} height={1} backgroundColor={color}><Text> </Text></Box>
+            {trackW - filledW > 0 && <Box width={trackW - filledW} height={1} backgroundColor={TRACK}><Text> </Text></Box>}
+          </Box>
+          {showSpark && spark(p, color)}
+          {showDelta && <Box width={6} flexShrink={0} justifyContent="flex-end">{change ?? <Text> </Text>}</Box>}
+          <Box flexGrow={1} justifyContent="flex-end">
+            <Text bold wrap="truncate">{isByTokens ? tokensText(cur, sum.guessedProjects.has(p)) : tasksText(cur)}</Text>
+          </Box>
+        </Box>
+      )
+    })
+    const isAnyGuessed = models.some(([m]) => sum.guessed.has(m)) || projects.some(p => sum.guessedProjects.has(p))
+
+    // ── the chart: AI time per day (7, or 30 for Month) or per month (Year), stacked by model ──
+    type Bucket = { label: string; ms: number; byModel: Record<string, number>; isNow: boolean; isFuture: boolean }
+    const addModels = (into: Record<string, number>, day: ReportDay | null) => {
+      if (day) for (const [m, ms] of Object.entries(dayModelMs(day))) into[m] = (into[m] ?? 0) + ms
+      return into
+    }
+    const buckets: Bucket[] = tab === 'year'
+      ? MONTHS.map((name, m) => {
+          const inMonth = days.filter(d => d.date.getMonth() === m)
+          return {
+            label: name, ms: inMonth.reduce((t, d) => t + (d.day?.aiMs ?? 0), 0),
+            byModel: inMonth.reduce((acc, d) => addModels(acc, d.day), {} as Record<string, number>),
+            isNow: offset === 0 && m === last.getMonth(), isFuture: m > last.getMonth(),
+          }
+        })
+      : (tab === 'today' ? weekDays : days).map((d, i, all) => ({
+          label: tab === 'month' ? String(d.date.getDate()) : WEEKDAYS[d.date.getDay()]!,
+          ms: d.day?.aiMs ?? 0, byModel: addModels({}, d.day),
+          // The chosen day on Today; the current day elsewhere, while looking at the current period.
+          isNow: i === all.length - 1 && (tab === 'today' || offset === 0), isFuture: false,
         }))
-      : (tab === 'month' ? days : (tab === 'today' ? null : days))?.map(d => ({
-          label: tab === 'month' ? String(d.date.getDate()) : WEEKDAYS[d.date.getDay()]!, ms: d.day?.aiMs ?? 0,
-          isNow: d === days[days.length - 1], isFuture: false,
-        })) ?? null
-    const weekDays = tab === 'today' ? await reportDays($, 'week', at) : null
-    const chartBuckets = buckets ?? weekDays!.map((d, i, all) => ({ label: WEEKDAYS[d.date.getDay()]!, ms: d.day?.aiMs ?? 0, isNow: i === all.length - 1, isFuture: false }))
-    const colW = Math.max(1, Math.min(tab === 'month' ? 2 : 4, Math.floor(width / chartBuckets.length) - 1))
-    const peak = Math.max(1, ...chartBuckets.map(b => b.ms))
-    const CHART_ROWS = 4
-    const filled = chartBuckets.map(b => (b.isFuture || b.ms <= 0 ? 0 : Math.max(1, Math.round((b.ms / peak) * CHART_ROWS))))
-    const streakDays = await reportDays($, 'month', at)
-    const best = tab === 'year'
-      ? chartBuckets.reduce((a, b) => (b.ms > a.ms ? b : a), chartBuckets[0]!)
-      : days.reduce((a, b) => ((b.day?.aiMs ?? 0) > (a.day?.aiMs ?? 0) ? b : a), days[0]!)
+    const stackTotals: Record<string, number> = {}
+    for (const b of buckets) for (const [m, ms] of Object.entries(b.byModel)) stackTotals[m] = (stackTotals[m] ?? 0) + ms
+    const stack = Object.entries(stackTotals).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([m]) => m) // bottom first
+    const CHART_ROWS = 6
+    const colW = Math.max(1, Math.min(tab === 'month' ? 2 : tab === 'year' ? 6 : 8, Math.floor((width + 1) / buckets.length) - 1))
+    const peak = Math.max(1, ...buckets.map(b => b.ms))
+    const shown = buckets.filter(b => !b.isFuture)
+    const avg = shown.length ? shown.reduce((t, b) => t + b.ms, 0) / shown.length : 0
+    const avgCells = Math.round((avg / peak) * CHART_ROWS)
+    const avgRow = avgCells > 0 ? CHART_ROWS + 1 - avgCells : -1 // row 0 holds the labels above the bars
+    const peakIdx = buckets.reduce((a, b, i) => (b.ms > (buckets[a]?.ms ?? 0) ? i : a), 0)
+    const column = (b: Bucket, ci: number) => {
+      const filled = b.isFuture || b.ms <= 0 ? 0 : Math.max(1, Math.round((b.ms / peak) * CHART_ROWS))
+      const top = CHART_ROWS + 1 - filled
+      const long = hoursShort(b.ms)
+      const text = long.length <= colW ? long : compactTime(b.ms)
+      const label = tab !== 'month' && filled > 0 && (ci === peakIdx || b.isNow) && text.length <= colW ? text : null
+      const cells: RenderElement[] = []
+      for (let r = 0; r < top; r++) {
+        if (label && r === top - 1) cells.push(<Box key={`c${ci}-l`} width={colW} height={1} overflow="hidden"><Text bold color={b.isNow ? REPORT_GOLD : undefined} wrap="truncate">{label}</Text></Box>)
+        else if (filled === 0 && r === CHART_ROWS && !b.isFuture) cells.push(line(`c${ci}-base`, colW, '▁', '#3a3a55'))
+        else if (r === avgRow) cells.push(line(`c${ci}-avg`, colW, '╌', '#55556a'))
+        else cells.push(blank(`c${ci}-${r}`, colW))
+      }
+      const parts = stack.filter(m => (b.byModel[m] ?? 0) > 0)
+      const heights = spreadCells(parts.map(m => b.byModel[m]!), filled)
+      if (filled > 0 && parts.length === 0) {
+        cells.push(<Box key={`c${ci}-all`} width={colW} height={filled} backgroundColor="#6a6ae4"><Text> </Text></Box>)
+      }
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (heights[i]! > 0) cells.push(<Box key={`c${ci}-m${i}`} width={colW} height={heights[i]!} backgroundColor={colorOf(parts[i]!)}><Text> </Text></Box>)
+      }
+      return <Box key={`rep-col-${ci}`} flexDirection="column" width={colW} flexShrink={0}>{cells}</Box>
+    }
+    const chartTitle = tab === 'year' ? `${last.getFullYear()} BY MONTH · BY MODEL`
+      : `${offset === 0 ? 'LAST ' : ''}${tab === 'month' ? '30' : '7'} DAYS · BY MODEL`
+
+    // ── when you work: the period's AI time by hour of the day ──
+    const hourTop = Math.max(0, ...sum.hours)
+    const hourW = Math.max(1, Math.min(3, Math.floor((width - 23) / 24)))
+    const AXIS_HOURS = [0, 6, 12, 18, 23]
+    // The busiest four hours in a row, trimmed to the hours in it that had work.
+    const busy = (() => {
+      const four = (from: number) => [0, 1, 2, 3].reduce((t, k) => t + (sum.hours[from + k] ?? 0), 0)
+      let best = 0
+      for (let hr = 1; hr <= 20; hr++) if (four(hr) > four(best)) best = hr
+      let from = best
+      let to = best + 3
+      while (from < to && !(sum.hours[from] ?? 0)) from += 1
+      while (to > from && !(sum.hours[to] ?? 0)) to -= 1
+      return { from, to: to + 1 }
+    })()
+    const activeHours = sum.hours.filter(v => v > 0).length
+    const firstBusy = sum.hours.findIndex(v => v >= hourTop * 0.1)
+
+    // ── the year's heatmap: one cell a day, weeks across ──
+    const heatmap = tab === 'year' ? (() => {
+      const jan1 = days[0]!.date
+      const lead = jan1.getDay() // the rows run Sunday to Saturday
+      const yearDays = Math.round((new Date(jan1.getFullYear(), 11, 31, 12).getTime() - jan1.getTime()) / 86_400_000) + 1
+      const weeks = Math.ceil((lead + yearDays) / 7)
+      const fit = Math.max(1, width - 4)
+      const lastWeek = Math.floor((lead + days.length - 1) / 7)
+      const startWeek = Math.max(0, Math.min(weeks - fit, lastWeek + 1 - fit))
+      const endWeek = Math.min(weeks, startWeek + fit)
+      const top = Math.max(0, ...days.map(d => d.day?.aiMs ?? 0))
+      // Month names: a spacer, then the name, each at the week its first day falls in.
+      const monthCells: RenderElement[] = []
+      let free = 0
+      for (let m = 0; m < 12; m++) {
+        const idx = Math.round((new Date(jan1.getFullYear(), m, 1, 12).getTime() - jan1.getTime()) / 86_400_000)
+        const col = Math.floor((lead + idx) / 7) - startWeek
+        if (col >= free && col + 3 <= endWeek - startWeek) {
+          if (col > free) monthCells.push(<Box key={`hm-gap-${m}`} width={col - free} height={1}><Text> </Text></Box>)
+          monthCells.push(<Box key={`hm-m-${m}`} width={4} height={1} overflow="hidden"><Text dimColor>{MONTHS[m]}</Text></Box>)
+          free = col + 4
+        }
+      }
+      // Each week a Box one cell wide, its days a small square each, so the columns line up whatever the font.
+      const weekCols = Array.from({ length: endWeek - startWeek }, (_, k) => {
+        const w = startWeek + k
+        return (
+          <Box key={`hm-w-${w}`} flexDirection="column" width={1} flexShrink={0}>
+            {Array.from({ length: 7 }, (_, r) => {
+              const idx = w * 7 + r - lead
+              const isDay = idx >= 0 && idx < days.length
+              return (
+                <Box key={`hm-${w}-${r}`} width={1} height={1} overflow="hidden">
+                  <Text color={isDay ? shade(days[idx]!.day?.aiMs ?? 0, top) : undefined}>{isDay ? '▪' : ' '}</Text>
+                </Box>
+              )
+            })}
+          </Box>
+        )
+      })
+      return (
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="row"><Box width={4} flexShrink={0}><Text> </Text></Box>{monthCells}</Box>
+          <Box flexDirection="row">
+            <Box flexDirection="column" width={4} flexShrink={0}>
+              {['', 'Mon', '', 'Wed', '', 'Fri', ''].map((name, r) => <Box key={`hm-day-${r}`} height={1}><Text dimColor>{name || ' '}</Text></Box>)}
+            </Box>
+            {weekCols}
+          </Box>
+        </Box>
+      )
+    })() : null
     const activeDays = days.filter(d => d.day?.tasks).length
-    const summary = tab === 'today' || tab === 'week'
-      ? `${hoursShort(chartBuckets.reduce((t, b) => t + b.ms, 0))} of AI time in the last 7 days · ${reportStreak(streakDays)} day streak`
-      : `${activeDays} active day${activeDays === 1 ? '' : 's'}${'ms' in best
-          ? ` · best month ${best.label}`
-          : best.day?.aiMs ? ` · best day ${MONTHS[best.date.getMonth()]} ${best.date.getDate()}` : ''}`
+
     const isEmpty = sum.tasks === 0 && sum.usd === 0
+    // ── the desktop's drawing: the whole report as one SVG, sized and colored as the design ──
+    const svg = Svg ? (() => {
+      const W = Math.max(360, Math.min(1000, Math.round(width * 10.4)))
+      const MONO = `'Cascadia Mono', Consolas, 'DejaVu Sans Mono', monospace`
+      const C = { text: '#e6e6e6', dim: '#8a8a8a', faint: '#3a3a3a', track: '#2b2b2b', green: '#4ec164', red: '#f0625a', violet: '#6a6ae4' }
+      const esc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+      const n1 = (v: number) => +v.toFixed(1)
+      const charW = (size: number) => size * 0.6 // the monospaced face's advance
+      const clip = (v: string, px: number, size: number) => {
+        const fits = Math.floor(px / charW(size))
+        return v.length <= fits ? v : `${v.slice(0, Math.max(1, fits - 1))}…`
+      }
+      type Run = { text: string; fill?: string; bold?: boolean }
+      type TextOpts = { size?: number; anchor?: 'start' | 'middle' | 'end'; fill?: string; bold?: boolean }
+      const text = (x: number, y: number, runs: Run[] | string, o: TextOpts = {}) => {
+        const list = typeof runs === 'string' ? [{ text: runs }] : runs
+        const spans = list.filter(run => run.text).map(run =>
+          `<tspan${run.fill ? ` fill="${run.fill}"` : ''}${run.bold ? ' font-weight="700"' : ''}>${esc(run.text)}</tspan>`).join('')
+        return `<text x="${n1(x)}" y="${n1(y)}" font-size="${o.size ?? 14}"${o.anchor ? ` text-anchor="${o.anchor}"` : ''} fill="${o.fill ?? C.text}"${o.bold ? ' font-weight="700"' : ''}>${spans}</text>`
+      }
+      const rect = (x: number, y: number, w: number, hgt: number, fill: string, rx = 0) =>
+        `<rect x="${n1(x)}" y="${n1(y)}" width="${n1(Math.max(0, w))}" height="${n1(Math.max(0, hgt))}"${rx ? ` rx="${rx}"` : ''} fill="${fill}"/>`
+      const card = (x: number, y: number, w: number, hgt: number, rx: number) =>
+        `<rect x="${n1(x + 0.5)}" y="${n1(y + 0.5)}" width="${n1(w - 1)}" height="${n1(hgt - 1)}" rx="${rx}" fill="none" stroke="${C.faint}"/>`
+      const dot = (y: number, fill: string) => `<circle cx="5" cy="${n1(y - 5)}" r="4" fill="${fill}"/>`
+      const arrow = (pct: number) => `${pct > 0 ? '▲' : '▼'} ${Math.abs(pct)}%`
+      const out: string[] = []
+      let y = 0
+      const head = (label: string, right?: string) => {
+        y += 34
+        out.push(text(0, y, label, { fill: C.dim, bold: true }))
+        const x0 = label.length * charW(14) + 10
+        const x1 = right ? W - right.length * charW(12) - 10 : W
+        out.push(rect(x0, y - 5, x1 - x0, 1, C.faint))
+        if (right) out.push(text(W, y, right, { size: 12, anchor: 'end', fill: C.dim }))
+        y += 6
+      }
+
+      // Title, its date, the rule fading out.
+      y += 18
+      out.push(`<text x="0" y="${y}" font-size="16" font-weight="700" fill="url(#rep-title)">${esc(title)}</text>`)
+      out.push(text(W, y, dateLabel, { anchor: 'end', fill: C.dim }))
+      y += 8
+      out.push(rect(0, y, W, 2, 'url(#rep-rule)'))
+
+      if (isEmpty) {
+        y += 34
+        out.push(text(0, y, tab === 'today'
+          ? offset === 0 ? 'Nothing finished yet today. Your first finished task shows up here.' : 'Nothing recorded on this day.'
+          : 'Nothing recorded for this stretch. OneLiner counts from the day it was installed.', { fill: C.dim }))
+      } else {
+        // Tiles: AI time large, the other four two by two.
+        y += 14
+        const isWideSvg = W >= 600
+        const gap = 8
+        const tileH = 60
+        const heroW = isWideSvg ? Math.round(W * 0.42) : W
+        const heroH = isWideSvg ? tileH * 2 + gap : 100
+        out.push(card(0, y, heroW, heroH, 10))
+        out.push(text(14, y + 26, 'AI TIME', { fill: C.dim, bold: true }))
+        out.push(text(14, y + (isWideSvg ? 72 : 62), hoursShort(sum.aiMs), { size: 34, bold: true, fill: REPORT_GOLD }))
+        const timePct = prev.aiMs > 0 ? Math.round(((sum.aiMs - prev.aiMs) / prev.aiMs) * 100) : 0
+        out.push(text(14, y + (isWideSvg ? 104 : 88), timePct
+          ? [{ text: arrow(timePct), fill: timePct > 0 ? C.green : C.red }, { text: ` ${vsLabel} (${hoursShort(prev.aiMs)})`, fill: C.dim }]
+          : [{ text: 'Claude working', fill: C.dim }]))
+        const gx = isWideSvg ? heroW + gap : 0
+        const gy = isWideSvg ? y : y + heroH + gap
+        const cw = (W - gx - gap) / 2
+        const pricePct = prev.usd > 0 ? Math.round(((sum.usd - prev.usd) / prev.usd) * 100) : 0
+        const tiles: [string, Run[]][] = [
+          ['SAVED BY CACHE', cacheSaved >= 0.01 ? [{ text: `~${usdShort(cacheSaved)}`, fill: C.green, bold: true }] : [{ text: 'nothing yet', fill: C.dim }]],
+          ['SESSIONS', [{ text: String(sum.sessions.size), fill: C.violet, bold: true }, { text: ` · ${tasksText(sum.tasks)}`, fill: C.dim }]],
+          ['API PRICE', [{ text: usdShort(sum.usd), bold: true }, ...(pricePct ? [{ text: `  ${arrow(pricePct)}`, fill: pricePct > 0 ? C.red : C.green }] : [])]],
+          ['TOKENS', [{ text: tokensShort(sum.tokens), bold: true }, { text: hit !== null && promptTokens > 0 ? ` · ${hit}% cached` : '', fill: C.dim }]],
+        ]
+        tiles.forEach(([label, runs], i) => {
+          const tx = gx + (i % 2) * (cw + gap)
+          const ty = gy + Math.floor(i / 2) * (tileH + gap)
+          out.push(card(tx, ty, cw, tileH, 8))
+          out.push(text(tx + 12, ty + 23, clip(label, cw - 24, 14), { fill: C.dim, bold: true }))
+          out.push(text(tx + 12, ty + 45, runs))
+        })
+        y = Math.max(y + heroH, gy + 2 * tileH + gap)
+
+        // Busiest day, longest task, streak.
+        if (facts.length > 0) {
+          y += 30
+          out.push(text(0, y, facts.flatMap(([before, value, after], i): Run[] => [
+            { text: i > 0 ? ' · ' : '', fill: C.dim }, { text: before }, { text: value, bold: true }, { text: after },
+          ])))
+        }
+
+        if (highlights.length > 0) {
+          head('HIGHLIGHTS')
+          for (const hl of highlights) {
+            y += 4
+            out.push(rect(0, y, 2, 19, REPORT_GOLD))
+            out.push(text(12, y + 15, [{ text: `${hl.icon} ` }, { text: hl.parts[0] }, { text: hl.parts[1], bold: true }, { text: hl.parts[2] }]))
+            y += 21
+          }
+        }
+
+        if (models.length > 0) {
+          head('WHO DID THE WORK', isByTokens ? 'by tokens' : 'by tasks')
+          y += 4
+          let x = 0
+          let bar = `<clipPath id="rep-share"><rect x="0" y="${y}" width="${W}" height="10" rx="3"/></clipPath><g clip-path="url(#rep-share)">`
+          for (const [m, v] of models) {
+            const w = modelTotal > 0 ? (modelValue(v) / modelTotal) * W : 0
+            bar += rect(x, y, w, 10, colorOf(m))
+            x += w
+          }
+          if (x < W) bar += rect(x, y, W - x, 10, C.track)
+          out.push(`${bar}</g>`)
+          y += 12
+          const totalText = (m: string, v: { tasks: number; tokens: number; usd: number }) =>
+            `${isByTokens ? tokensText(v.tokens, sum.guessed.has(m)) : tasksText(v.tasks)} · ${usdShort(v.usd)}`
+          const totalW = Math.max(...models.map(([m, v]) => totalText(m, v).length)) * charW(14) + 24
+          for (const [m, v] of models) {
+            y += 23
+            const pct = modelTotal > 0 ? Math.round((modelValue(v) / modelTotal) * 100) : 0
+            out.push(dot(y, colorOf(m)))
+            out.push(text(18, y, clip(shortModel(m), 124, 14), { bold: true }))
+            if (W >= 560 && v.tasks > 0) out.push(text(150, y, `${usdShort(v.usd / v.tasks)} / task`, { size: 12, fill: C.dim }))
+            out.push(text(W - totalW, y, pct === 0 && modelValue(v) > 0 ? '<1%' : `${pct}%`, { anchor: 'end', fill: C.dim }))
+            out.push(text(W, y, totalText(m, v), { anchor: 'end', bold: true }))
+          }
+        }
+
+        if (projects.length > 0) {
+          head('WHERE IT WENT')
+          const rightText = (p: string) => (isByTokens ? tokensText(projectValue(p, sum), sum.guessedProjects.has(p)) : tasksText(projectValue(p, sum)))
+          const rightW = Math.max(...projects.map(p => rightText(p).length)) * charW(14) + 14
+          const deltaW = showDelta ? 58 : 0
+          const sparkW = sparkGroups.length * 8
+          const trackX = 150
+          const trackEnd = W - rightW - deltaW - sparkW - 22
+          projects.forEach((p, i) => {
+            y += 24
+            const color = REPORT_PROJECT_COLORS[i % REPORT_PROJECT_COLORS.length]!
+            const cur = projectValue(p, sum)
+            const before = projectValue(p, prev)
+            out.push(dot(y, color))
+            out.push(text(18, y, clip(baseName(p), trackX - 28, 14), { bold: true }))
+            const tw = trackEnd - trackX
+            out.push(rect(trackX, y - 9, tw, 8, C.track, 2))
+            out.push(rect(trackX, y - 9, Math.max(4, (cur / topProject) * tw), 8, color, 2))
+            const vals = sparkGroups.map(g => g.reduce((t, { day }) => t + (day ? (isByTokens ? day.projectTokens?.[p] ?? 0 : day.projects[p] ?? 0) : 0), 0))
+            const top = Math.max(0, ...vals)
+            vals.forEach((v, k) => {
+              const bh = v > 0 && top > 0 ? Math.max(2, (v / top) * 15) : 1
+              out.push(rect(trackEnd + 12 + k * 8, y - bh, 6, bh, v > 0 ? color : C.faint))
+            })
+            if (showDelta) {
+              const pct = before > 0 ? Math.round(((cur - before) / before) * 100) : 0
+              out.push(text(W - rightW, y, before <= 0 ? 'new' : pct ? arrow(pct) : '', { size: 12, anchor: 'end', fill: before <= 0 || pct > 0 ? C.green : C.red }))
+            }
+            out.push(text(W, y, rightText(p), { anchor: 'end', bold: true }))
+          })
+        }
+        if (isByTokens && isAnyGuessed) {
+          y += 22
+          out.push(text(0, y, "~ estimated: before v1.0.10 a day's tokens were kept as one total, split here by its tasks.", { size: 12, fill: C.dim }))
+        }
+      }
+
+      // The year's heatmap: a square a day, weeks across.
+      if (tab === 'year') {
+        head('EVERY DAY')
+        const jan1 = days[0]!.date
+        const lead = jan1.getDay()
+        const yearDays = Math.round((new Date(jan1.getFullYear(), 11, 31, 12).getTime() - jan1.getTime()) / 86_400_000) + 1
+        const weeks = Math.ceil((lead + yearDays) / 7)
+        const labelW = 38
+        const step = Math.max(5, Math.min(14, Math.floor((W - labelW) / weeks)))
+        const cell = step - 3
+        const top = Math.max(0, ...days.map(d => d.day?.aiMs ?? 0))
+        y += 16
+        let freeX = 0
+        for (let m = 0; m < 12; m++) {
+          const idx = Math.round((new Date(jan1.getFullYear(), m, 1, 12).getTime() - jan1.getTime()) / 86_400_000)
+          const x = labelW + Math.floor((lead + idx) / 7) * step
+          if (x >= freeX) { out.push(text(x, y, MONTHS[m]!, { size: 12, fill: C.dim })); freeX = x + 3 * charW(12) + 6 }
+        }
+        y += 8
+        ;['', 'Mon', '', 'Wed', '', 'Fri', ''].forEach((name, r) => { if (name) out.push(text(0, y + r * step + cell - 1, name, { size: 11, fill: C.dim })) })
+        for (let w = 0; w < weeks; w++) {
+          for (let r = 0; r < 7; r++) {
+            const idx = w * 7 + r - lead
+            if (idx < 0 || idx >= days.length) continue
+            out.push(rect(labelW + w * step, y + r * step, cell, cell, shade(days[idx]!.day?.aiMs ?? 0, top), 2))
+          }
+        }
+        y += 7 * step - 3
+      }
+
+      // The chart, stacked by model, with the average dashed across.
+      head(chartTitle, avg > 0 ? `- - avg ${hoursShort(avg)}` : undefined)
+      const chartH = 130
+      y += 24
+      const count = buckets.length
+      const gapC = count > 12 ? 3 : 8
+      const colPx = (W - gapC * (count - 1)) / count
+      const base = y + chartH
+      // The average first, so the bars and their values draw over it.
+      if (avg > 0) {
+        const ay = n1(base - (avg / peak) * chartH)
+        out.push(`<line x1="0" x2="${W}" y1="${ay}" y2="${ay}" stroke="#777" stroke-width="1" stroke-dasharray="4 3"/>`)
+      }
+      buckets.forEach((b, ci) => {
+        const x = ci * (colPx + gapC)
+        if (b.isFuture) return
+        const tall = b.ms > 0 ? Math.max(3, (b.ms / peak) * chartH) : 0
+        if (tall === 0) { out.push(rect(x, base - 2, colPx, 2, C.faint)); return }
+        const parts = stack.filter(m => (b.byModel[m] ?? 0) > 0)
+        const assigned = parts.reduce((t, m) => t + b.byModel[m]!, 0)
+        if (parts.length === 0) out.push(rect(x, base - tall, colPx, tall, C.violet))
+        let yy = base
+        for (const m of parts) {
+          const part = (b.byModel[m]! / assigned) * tall
+          out.push(rect(x, yy - part, colPx, part, colorOf(m)))
+          yy -= part
+        }
+        if (b.isNow) out.push(`<rect x="${n1(x - 2)}" y="${n1(base - tall - 2)}" width="${n1(colPx + 4)}" height="${n1(tall + 2)}" rx="3" fill="none" stroke="${REPORT_GOLD}" stroke-width="1.5"/>`)
+        if (tab !== 'month' && (ci === peakIdx || b.isNow)) {
+          out.push(text(x + colPx / 2, base - tall - 8, hoursShort(b.ms), { size: 12, anchor: 'middle', bold: true, fill: b.isNow ? REPORT_GOLD : C.text }))
+        }
+      })
+      y = base + 17
+      buckets.forEach((b, ci) => {
+        if (tab === 'month' && ci % 5 !== 4 && ci !== count - 1) return
+        out.push(text(ci * (colPx + gapC) + colPx / 2, y, b.label, { size: 12, anchor: 'middle', bold: b.isNow, fill: b.isNow ? REPORT_GOLD : C.dim }))
+      })
+      if (tab === 'year') {
+        y += 16
+        buckets.forEach((b, ci) => {
+          if (b.ms > 0 && !b.isFuture) out.push(text(ci * (colPx + gapC) + colPx / 2, y, b.ms >= 3_600_000 ? `${Math.round(b.ms / 3_600_000)}h` : compactTime(b.ms), { size: 11, anchor: 'middle', fill: C.dim }))
+        })
+        y += 28
+        out.push(text(0, y, [
+          { text: `${activeDays} active day${activeDays === 1 ? '' : 's'}`, bold: true },
+          { text: ` · ${hoursShort(sum.aiMs)} AI time · ${usdShort(sum.usd)} at API rates`, fill: C.dim },
+        ]))
+        const moreX = W - 4 * charW(12)
+        out.push(text(W, y, 'more', { size: 12, anchor: 'end', fill: C.dim }))
+        SHADES.forEach((c, i) => out.push(rect(moreX - 6 - (SHADES.length - i) * 14, y - 10, 11, 11, c, 2)))
+        out.push(text(moreX - 12 - SHADES.length * 14, y, 'less', { size: 12, anchor: 'end', fill: C.dim }))
+      }
+
+      // When you work: the hours of the day.
+      if (sum.hasHours && hourTop > 0) {
+        head('WHEN YOU WORK')
+        y += 4
+        const cellPx = (W - 3 * 23) / 24
+        sum.hours.forEach((v, hr) => out.push(rect(hr * (cellPx + 3), y, cellPx, 14, shade(v, hourTop), 2)))
+        y += 30
+        for (const hr of AXIS_HOURS) {
+          out.push(text(hr === 23 ? W : hr * (cellPx + 3), y, String(hr).padStart(2, '0'), { size: 12, fill: C.dim, anchor: hr === 23 ? 'end' : 'start' }))
+        }
+        y += 24
+        out.push(text(0, y, [
+          { text: 'Most work ', fill: C.dim }, { text: `${hourLabel(busy.from)} - ${hourLabel(busy.to % 24)}`, bold: true },
+          { text: activeHours >= 4 && firstBusy > 0 && firstBusy < busy.from ? ` · quietest before ${hourLabel(firstBusy)}` : '', fill: C.dim },
+        ]))
+      }
+
+      // The footer.
+      y += 18
+      out.push(rect(0, y, W, 1, C.faint))
+      y += 22
+      out.push(text(W, y, `API price = same work at API rates · v${VERSION} © deadraw`, { size: 12, anchor: 'end', fill: '#5a5a5a' }))
+      y += 8
+      const H = Math.ceil(y)
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${MONO}">`
+        + `<defs><linearGradient id="rep-title" x1="0" x2="1"><stop offset="0" stop-color="${GRAD_FROM}"/><stop offset="1" stop-color="${GRAD_TO}"/></linearGradient>`
+        + `<linearGradient id="rep-rule" x1="0" x2="1"><stop offset="0" stop-color="${GRAD_FROM}"/><stop offset="0.4" stop-color="${GRAD_TO}"/><stop offset="0.8" stop-color="${GRAD_TO}" stop-opacity="0"/></linearGradient></defs>`
+        + `${out.join('')}</svg>`
+    })() : null
+    if (Svg && svg) {
+      return (
+        <Box flexDirection="column" width={width}>
+          {/* Step spacing ("sm"), so the rows a narrow pane wraps the buttons onto keep a gap between them too. */}
+          <Box flexDirection="row" justifyContent="space-between" flexWrap="wrap" gap="sm">
+            <Box flexDirection="row" gap="sm" flexWrap="wrap">{tabs}</Box>
+            <Box flexDirection="row" gap="sm" flexWrap="wrap">
+              <Box flexDirection="row" gap="sm">{byButtons}</Box>
+              <Box flexDirection="row" gap="sm">{stepButtons}</Box>
+            </Box>
+          </Box>
+          <Box marginTop={1}>
+            <Svg source={svg} alt={`${title}, ${dateLabel}: ${hoursShort(sum.aiMs)} of AI time, ${tasksText(sum.tasks)}, ${usdShort(sum.usd)} at API rates.`} />
+          </Box>
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column" width={width}>
         <Box flexDirection="row" justifyContent="space-between" flexWrap="wrap">
           <Box flexDirection="row" gap={1} flexWrap="wrap">{tabs}</Box>
-          <Box flexDirection="row" gap={1}>{byButtons}</Box>
+          <Box flexDirection="row" gap={1}>{stepButtons}</Box>
         </Box>
         <Box flexDirection="row" justifyContent="space-between" marginTop={1}>
-          <Text bold>{titles[tab]}</Text>
+          {gradientText(title)}
           <Text dimColor>{dateLabel}</Text>
         </Box>
         <Box flexDirection="row">
-          {line('title-gold', titles[tab].length + 2, '━', REPORT_GOLD)}
+          {gradientLine('title-grad', Math.min(width, title.length + 4))}
           {line('title-rest', null, '─')}
         </Box>
         {isEmpty ? (
           <Box marginTop={1}><Text dimColor>{tab === 'today'
-            ? 'Nothing finished yet today. Your first finished task shows up here.'
-            : 'Nothing recorded for this stretch yet. OneLiner counts from the day it was installed.'}</Text></Box>
+            ? offset === 0 ? 'Nothing finished yet today. Your first finished task shows up here.' : 'Nothing recorded on this day.'
+            : 'Nothing recorded for this stretch. OneLiner counts from the day it was installed.'}</Text></Box>
         ) : (
           <Box flexDirection="column">
-            <Box flexDirection="row" gap={1} marginTop={1}>{tiles}</Box>
-            <Text dimColor>{[
-              cacheSaved >= 0.01 ? `cache saved ~${usdShort(cacheSaved)}` : '',
-              `${sum.tasks} task${sum.tasks === 1 ? '' : 's'}`,
-              `${tokensShort(sum.tokens)} tokens`,
-            ].filter(Boolean).join(' · ')}</Text>
-            {models.length > 0 && heading('WHO DID THE WORK')}
-            {models.map(([m, v], i) => row(`rep-m-${i}`, REPORT_COLORS[i % REPORT_COLORS.length]!, shortModel(m), share(v),
-              `${isByTokens ? tokensText(v.tokens, sum.guessed.has(m)) : tasksText(v.tasks)} · ${usdShort(v.usd)}`))}
+            {tilesBlock}
+            {facts.length > 0 && (
+              <Box marginTop={1}>
+                <Text wrap="wrap">{facts.flatMap(([before, value, after], i) => [
+                  i > 0 ? <Text dimColor>{' · '}</Text> : '', before, <Text bold>{value}</Text>, after,
+                ])}</Text>
+              </Box>
+            )}
+            {highlights.length > 0 && heading('HIGHLIGHTS')}
+            {highlights.map((hl, i) => (
+              <Box key={`rep-hl-${i}`} flexDirection="row" gap={1}>
+                <Text color={REPORT_GOLD}>│</Text>
+                <Text>{hl.icon}</Text>
+                <Text wrap="truncate">{hl.parts[0]}<Text bold>{hl.parts[1]}</Text>{hl.parts[2]}</Text>
+              </Box>
+            ))}
+            {models.length > 0 && heading('WHO DID THE WORK', byButtons)}
+            {models.length > 0 && shareBar}
+            {modelRows}
             {projects.length > 0 && heading('WHERE IT WENT')}
-            {projects.map(([p, v], i) => row(`rep-p-${i}`, REPORT_COLORS[(i + 2) % REPORT_COLORS.length]!, baseName(p), share(v),
-              isByTokens ? tokensText(v.tokens, sum.guessedProjects.has(p)) : tasksText(v.tasks)))}
+            {projectRows}
             {isByTokens && isAnyGuessed && (
               <Text dimColor>~ estimated: before v1.0.10 a day's tokens were kept as one total, split here by its tasks.</Text>
             )}
           </Box>
         )}
-        {heading(tab === 'year' ? `${last.getFullYear()} BY MONTH` : tab === 'month' ? 'LAST 30 DAYS' : 'LAST 7 DAYS')}
-        <Box flexDirection="row" gap={1} marginTop={1} alignItems="flex-end">
-          {chartBuckets.map((b, ci) => (
-            <Box key={`rep-col-${ci}`} flexDirection="column" width={colW} justifyContent="flex-end" height={CHART_ROWS}>
-              {filled[ci]! > 0
-                ? <Box width={colW} height={filled[ci]!} backgroundColor={b.isNow ? REPORT_GOLD : '#6a6ae4'}><Text> </Text></Box>
-                : line(`rep-base-${ci}`, colW, '▁', b.isFuture ? undefined : '#3a3a55')}
-            </Box>
-          ))}
-        </Box>
+        {heatmap && heading('EVERY DAY')}
+        {heatmap}
+        {heading(chartTitle, avg > 0 ? <Text dimColor>{`avg ${hoursShort(avg)}`}</Text> : null)}
+        <Box flexDirection="row" gap={1} marginTop={1}>{buckets.map(column)}</Box>
         {tab !== 'month' && (
           <Box flexDirection="row" gap={1}>
-            {chartBuckets.map((b, ci) => (
-              <Box key={`rep-label-${ci}`} width={colW} overflow="hidden"><Text bold={b.isNow} dimColor={!b.isNow} wrap="truncate">{b.label}</Text></Box>
+            {buckets.map((b, ci) => (
+              <Box key={`rep-label-${ci}`} width={colW} overflow="hidden">
+                <Text bold={b.isNow} color={b.isNow ? REPORT_GOLD : undefined} dimColor={!b.isNow} wrap="truncate">{b.label}</Text>
+              </Box>
             ))}
           </Box>
         )}
-        <Text bold>{summary}</Text>
-        <Box marginTop={1}><Text dimColor italic>AI time is how long Claude worked. API price is what the same work costs at API rates, as Claude Code prices each response; on a subscription you pay your plan instead.</Text></Box>
+        {tab === 'year' && (
+          <Box flexDirection="row" gap={1}>
+            {buckets.map((b, ci) => (
+              <Box key={`rep-value-${ci}`} width={colW} overflow="hidden">
+                <Text dimColor wrap="truncate">{b.ms > 0 && !b.isFuture ? (b.ms >= 3_600_000 ? `${Math.round(b.ms / 3_600_000)}h` : compactTime(b.ms)) : ' '}</Text>
+              </Box>
+            ))}
+          </Box>
+        )}
+        {tab === 'year' && (
+          <Box flexDirection="row" justifyContent="space-between" flexWrap="wrap" marginTop={1}>
+            <Text wrap="truncate">
+              <Text bold>{`${activeDays} active day${activeDays === 1 ? '' : 's'}`}</Text>
+              <Text dimColor>{` · ${hoursShort(sum.aiMs)} AI time · ${usdShort(sum.usd)} at API rates`}</Text>
+            </Text>
+            <Box flexDirection="row">
+              <Text dimColor>less </Text>
+              {SHADES.map(c => <Box key={`hm-key-${c}`} width={1} height={1} overflow="hidden"><Text color={c}>▪</Text></Box>)}
+              <Text dimColor> more</Text>
+            </Box>
+          </Box>
+        )}
+        {sum.hasHours && hourTop > 0 && heading('WHEN YOU WORK')}
+        {sum.hasHours && hourTop > 0 && (
+          <Box flexDirection="column">
+            <Box flexDirection="row" gap={1} marginTop={1}>
+              {sum.hours.map((v, hr) => <Box key={`rep-hour-${hr}`} width={hourW} height={1} backgroundColor={shade(v, hourTop)}><Text> </Text></Box>)}
+            </Box>
+            <Box flexDirection="row" gap={1}>
+              {sum.hours.map((_, hr) => (
+                <Box key={`rep-axis-${hr}`} width={hourW} overflow="visible">
+                  <Text dimColor>{AXIS_HOURS.includes(hr) ? String(hr).padStart(2, '0') : ' '}</Text>
+                </Box>
+              ))}
+            </Box>
+            <Text wrap="truncate">
+              <Text dimColor>Most work </Text>
+              <Text bold>{`${hourLabel(busy.from)} - ${hourLabel(busy.to % 24)}`}</Text>
+              {activeHours >= 4 && firstBusy > 0 && firstBusy < busy.from ? <Text dimColor>{` · quietest before ${hourLabel(firstBusy)}`}</Text> : ''}
+            </Text>
+          </Box>
+        )}
+        <Box marginTop={1}>{line('foot-rule', null, '─')}</Box>
+        <Box flexDirection="row" justifyContent="flex-end">
+          <Text dimColor wrap="truncate">API price = same work at API rates · <Text color={CREDIT_COLOR}>{`v${VERSION} © deadraw`}</Text></Text>
+        </Box>
       </Box>
     )
   })
